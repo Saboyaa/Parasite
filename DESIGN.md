@@ -66,10 +66,26 @@ Spec: `SPEC-1.0.md`. What `verify` caught on the way, in order:
 
 Result: 5 consecutive passes of all ten checks (A, F, B, C, D, E, G×2, H, J); the fake parasite fails all.
 
+## 1.1 (2026-12-22): async, hardware counters, network
+- **Async:** `traced!` wraps any future; the ticket carries running cycles and the number of polls. A slow piece that waited is `waiting`; one that barely waited is judged with the kernel's view of its thread.
+- **Hardware counters** (opt-in, `PARASITE_HW=1`): cycles, instructions and LLC misses read with `rdpmc` at each mark (hybrid PMU chosen from the starting core). `hwcheck`: one read of the three costs ~27 TSC cycles on a P-core, ~40 on an E-core. Typical values per piece are learned from non-slow operations (first 1,000 then a slow moving average).
+- **Network:** `flood` sends 200-packet UDP bursts to loopback every 5 ms; with RPS steering loopback to the victim's core, each burst becomes `softirq:NET_RX` there.
+
+What `verify` caught:
+1. **The test executor woke without waiting**: normal requests left a stale `unpark` token, so the 100 µs wait never happened. The parasite had measured it right. The executor now waits on a flag.
+2. **Async "running" label**: the K check demanded precision for "running", but P-cores produce 1.2–1.5 µs stalls with no event by themselves (see v0.1). Async own time now follows C's rule: `unexplained`, found ≥95% and the kernel and waiting not blamed, no precision.
+3. **K at exactly 95%**: the 10 sabotages inside the warm-up decided the result. K now runs 400,000 requests.
+4. **Tickets lost under load** (E, G, I, up to 1.6M in some runs): a piece's name was copied into a String for every operation, stats lived in a BTreeMap, and a backlog was judged in one go while no ring was drained. Fixed: names only for slow lines, integer-hash map, at most 4,096 judgments per thread per loop. E then passed 4 stress runs with 0 lost.
+5. **verify crashed** reading "-" in the new hardware columns.
+
+**Criterion change:** K's second check (see 2).
+
+Result: 5 consecutive passes of all fifteen checks (A, F, B, C, D, E, G×2, H, I, J, K×2, L, M), 0 lost; the fake parasite fails A, B, C, I, K, L.
+
 ## Next
-- Split Tokio pieces into running and waiting.
-- Planted NET_RX scenario (needs root for RPS on loopback).
-- Hardware causes for the unexplained P-core stalls (frequency, C-states, cache).
+- Measure the extra cost to the program with `PARASITE_HW=1`.
+- A planted `slow_clock` scenario (needs root to change the frequency).
+- Explain the 1.2–1.5 µs P-core stalls with the counters on.
 
 ## Abandon if
 - the marks slow the victim more than the defects it looks for;

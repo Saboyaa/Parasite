@@ -24,7 +24,11 @@ fn on_packet(p: &[u8]) {
     let msg = { let _d = parasite::piece!("decode"); decode(p) };   // pieces nest
     { let _b = parasite::piece!("book"); book.apply(&msg) };
 }
+
+// async: total span, time actually polled (running) and time waiting, with any executor (Tokio included)
+let resp = parasite::traced!("fetch", client.get(url)).await;
 ```
+Hardware counters (cycles, instructions, last-level cache misses, read with `rdpmc` at each mark) are opt-in: start the program with `PARASITE_HW=1`.
 ```
 sudo parasite record --pid $(pidof my-service) --cores 2,3 --core 9 --for 10 --out run.txt
 parasite report run.txt
@@ -43,7 +47,9 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 | `off_cpu` | who came in, when, and for exactly how long (`sched_switch` out/in) |
 | `interrupt` / `softirq` | the handler (`timer`, the IRQ's name, `softirq:NET_RX`...) and its measured duration (entry/exit) |
 | `page_fault` | when, and how many |
-| `unexplained` | no kernel event at all: the time was the program's own (or the hardware's) |
+| `waiting` | async pieces: polls, running ns, waiting ns, typical waiting |
+| `cache_miss` / `more_work` / `slow_clock` | with `PARASITE_HW=1` and no kernel event: LLC misses, instructions, or core cycles per TSC tick, each next to the piece's typical value |
+| `unexplained` | no event at all: the time was the program's own (or the hardware's, if counters are off) |
 
 ## How it works
 - **Marks:** `rdtsc` + `rdpid` to start, `rdtscp` to end (so the core of each end is known). Raw TSC goes into the ring; the parasite converts it to the kernel's perf clock with the `time_zero/time_mult/time_shift` the kernel publishes, so marks and kernel events share one clock with no calibration.
@@ -56,19 +62,23 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 
 | | Planted | Must say | Result (5 consecutive runs) |
 |---|---|---|---|
-| A | a thief takes the victim's core in 0.4 ms bursts | `off_cpu next=thief` | 99–100% found, 100% precision |
-| F | same | off-CPU time covers each burst; median excess < 5 µs | 99–100% cover; excess median 1.6 µs, p90 3.0 µs (the thief's own wake-up/sleep path) |
-| B | page returned with `madvise` before 1 in 1,000 ops | `page_fault` | 99–100% |
+| A | a thief takes the victim's core in 0.4 ms bursts | `off_cpu next=thief` | 98–100% found, 100% precision |
+| F | same | off-CPU time covers each burst; median excess < 5 µs | 98–100% cover; excess median 1.4 µs, p90 2.3 µs (the thief's own wake-up/sleep path) |
+| B | page returned with `madvise` before 1 in 1,000 ops | `page_fault` | 100% |
 | C | 50× more work in 1 in 1,000 ops | flagged, kernel **not** blamed | 99% |
 | D | nothing | every accusation carries its event | pass |
-| E | two threads on cores 2 and 3, thief only on 3 | only the thread on 3 | 96–100%, 100% precision |
+| E | two threads on cores 2 and 3, thief only on 3 | only the thread on 3 | 99–100%, 100% precision |
 | G | `outer { inner }`, page fault inside `inner` | `outer`: `child=inner`; `inner`: `page_fault` | 99% / 99% |
 | H | thread moved to core 3 and back inside one op | `migrated from=2 to=3` | 98% |
-| J | a ~100 ns operation | own p50 within 5% of the same op timed alone | 96–100% |
+| I | UDP bursts to loopback, steered to the victim's core with RPS | `softirq:NET_RX` | 99% of ~3,000 hit ops, 100% precision |
+| J | a ~100 ns operation | own p50 within 5% of the same op timed alone | 96–98% |
+| K | async requests: 1 in 1,000 waits 100 µs; 1 in 1,000 works 50× more | `waiting` / not waiting, kernel not blamed | 98% (99% precision) / 98% |
+| L | `PARASITE_HW=1`, 200 random reads over 64 MB in 1 in 1,000 ops | `cache_miss` | 99% |
+| M | `PARASITE_HW=1`, 50× more work in 1 in 1,000 ops | `more_work` (instructions vs typical) | 99% |
 
-0 lost tickets and 0 lost kernel events in every run; peak memory 14 MB. A fake parasite that guesses fails every scenario. The ~1–2% not found in B, C, G, H are the sabotages inside the 10,000-operation warm-up, when "normal" is not known yet.
+0 lost tickets and 0 lost kernel events in every run; peak memory 70 MB (the 64 MB buffer of L). A fake parasite that guesses fails every scenario. The ~1–2% not found are the sabotages inside the 10,000-operation warm-up, when "normal" is not known yet. Scenario I needs `echo 4 | sudo tee /sys/class/net/lo/queues/rx-0/rps_cpus` (undo with `echo 0`) and skips itself otherwise.
 
-**Cost to the program** (J, P-core, i7-1265U): a ~85 ns operation takes ~116 ns with marks: **about 31 ns per piece** of throughput, while the measurement itself adds 7–10 ns, which is subtracted. For pieces shorter than ~200 ns, mark the enclosing piece instead.
+**Cost to the program** (J, P-core, i7-1265U): a ~88 ns operation takes ~120 ns with marks: **about 32 ns per piece** of throughput, while the measurement itself adds 7–10 ns, which is subtracted. For pieces shorter than ~200 ns, mark the enclosing piece instead. With `PARASITE_HW=1`, each mark also reads three counters (~10 ns per read on a P-core); that extra cost to the program has not been measured yet.
 
 ## Things it found on a laptop
 - With music playing in Firefox, its `AudioIPC` callback thread ran on the victim's core and preempted it ~23 times per run; the parasite named it.
@@ -77,9 +87,8 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 
 ## Limits
 - x86-64 Linux; needs `rdpid` for the cheapest start mark (falls back to `rdtscp`).
-- Tokio: a piece that crosses an `.await` is reported with the thread it started and ended on (`crossed`), but its time is not yet split into running and waiting.
-- Softirq attribution is implemented and unit-tested; the planted NET_RX scenario needs root (to steer loopback packets with RPS) and is not in the default run yet.
-- Hardware causes (frequency, C-states, cache misses) are not attributed yet.
+- Async pieces: when a piece barely waited, kernel events on its thread are used; when it waited, the thread ran other tasks meanwhile, so only `waiting` vs own time is reported.
+- Hardware counters belong to the core type the thread started on (hybrid CPUs); C-states are not attributed; `slow_clock` has unit tests but no planted scenario (changing the clock needs root).
 - `irq_work` entry/exit is refused by some kernels even with `perf_event_paranoid=-1`; refused events are listed in the report.
 
 ## Prior art
