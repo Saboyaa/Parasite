@@ -85,8 +85,5 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 ## Prior art
 SHIM (ISCA 2015), KUtrace (Dick Sites), magic-trace (Jane Street), `perf sched timehist`, `rtla osnoise`.
 
-## How it was built
-With Claude Code as the coding agent. I set the goal, the acceptance tests and the rules (`AGENTS.md`): done means `verify` passed 5 times in a row; never edit the answer key or a threshold to pass; every number states its run count and range. The measurements, the bugs `verify` caught, and every change to a criterion, with the reason, are in `DESIGN.md` and `SPEC-1.0.md`.
-
 ## License
 MIT
