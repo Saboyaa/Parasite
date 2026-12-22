@@ -18,7 +18,12 @@ const MAX_HANDLER_NS: u64 = 5_000_000;
 
 /// One stretch off the CPU: left at `out` on core `from`, came back at `back` on core `to`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Off { pub out: u64, pub back: u64, pub who: String, pub from: u32, pub to: u32 }
+pub struct Off { pub out: u64, pub back: u64, pub who: String, pub from: u32, pub to: u32,
+    /// Idle state the core it came back on spent longest in meanwhile, and the ns from its last idle exit to
+    /// the next task running there (the cost of waking the core).
+    pub idle: Option<(String, u64)>,
+    /// ns between the thread being woken and running again (waiting for its turn).
+    pub runnable: Option<u64> }
 
 #[derive(Default)]
 pub struct Kernel {
@@ -33,6 +38,11 @@ pub struct Kernel {
     faults: HashMap<u32, VecDeque<u64>>,
     /// per core: every switch (time, who came in), to find who held the core longest while a thread was out
     switches: HashMap<u32, VecDeque<(u64, String)>>,
+    /// per core: idle stretches (enter, exit, state name, state index), and the open one
+    idle: HashMap<u32, VecDeque<(u64, u64, String)>>,
+    open_idle: HashMap<u32, (u64, String)>,
+    /// per thread: last time it was woken
+    woken: HashMap<u32, u64>,
 }
 
 /// What the kernel did during one operation. Durations in ns.
@@ -61,11 +71,18 @@ impl Kernel {
                 if prev != 0 { self.open_off.insert(prev, (t, next_comm, core)); }
                 if let Some((out, first, from)) = self.open_off.remove(&next) {
                     let who = self.longest(from, out, t).unwrap_or(first);
-                    self.off.entry(next).or_default().push_back(Off { out, back: t, who, from, to: core });
+                    let idle = self.idle_during(core, out, t);
+                    let runnable = self.woken.remove(&next).filter(|w| *w >= out && *w <= t).map(|w| t - w);
+                    self.off.entry(next).or_default().push_back(Off { out, back: t, who, from, to: core, idle, runnable });
                 }
             }
             Event::PageFault { tid } => self.faults.entry(tid).or_default().push_back(t),
             Event::Enter(n) => self.open_handlers.entry(core).or_default().push((t, n)),
+            Event::Wakeup { tid } => { self.woken.insert(tid, t); }
+            Event::Idle(Some(state)) => { self.open_idle.insert(core, (t, state)); }
+            Event::Idle(None) => {
+                if let Some((s, state)) = self.open_idle.remove(&core) { self.idle.entry(core).or_default().push_back((s, t, state)); }
+            }
             Event::Exit => {
                 if let Some((s, n)) = self.open_handlers.entry(core).or_default().pop() {
                     let q = self.handlers.entry(core).or_default();
@@ -74,6 +91,18 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// The deepest idle state core `c` was in during [a, b] (by longest stay), and the time from its last idle exit to `b`.
+    fn idle_during(&self, c: u32, a: u64, b: u64) -> Option<(String, u64)> {
+        let q = self.idle.get(&c)?;
+        let i = q.partition_point(|x| x.1 < a);
+        let seg: Vec<&(u64, u64, String)> = q.range(i..).take_while(|x| x.0 < b).collect();
+        let longest = seg.iter().max_by_key(|x| x.1 - x.0)?;
+        let last_exit = seg.iter().map(|x| x.1).max()?;
+        // the first task switched in after the core left idle: that gap is what waking the core cost
+        let first_run = self.switches.get(&c).and_then(|q| { let j = q.partition_point(|x| x.0 < last_exit); q.get(j).map(|x| x.0) }).unwrap_or(b).min(b);
+        Some((longest.2.clone(), first_run.saturating_sub(last_exit)))
     }
 
     /// Who held core `c` longest during [a, b], from its switch history.
@@ -130,6 +159,8 @@ impl Kernel {
         // (bounded: threads asleep for over a second would otherwise keep it forever)
         let oldest_out = self.open_off.values().map(|o| o.0).min().unwrap_or(t).min(t).max(t.saturating_sub(1_000_000_000));
         for q in self.switches.values_mut() { while q.len() > 1 && q[1].0 < oldest_out { q.pop_front(); } }
+        self.woken.retain(|_, w| *w + 1_000_000_000 > t);
+        for q in self.idle.values_mut() { while q.front().is_some_and(|x| x.1 < oldest_out) { q.pop_front(); } }
         self.off.retain(|_, q| !q.is_empty());
         self.faults.retain(|_, q| !q.is_empty());
     }
@@ -152,7 +183,9 @@ pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: 
         let (off, irq, soft) = (b.off_ns(), b.irq_ns(), b.softirq_ns());
         if off >= irq && off >= soft {
             let w = b.off_cpu.iter().max_by_key(|x| x.back - x.out).unwrap();
-            return (format!("ev={},next={},ns={off}", w.out, w.who), "off_cpu");
+            let mut idle = w.idle.as_ref().map_or(String::new(), |(st, x)| format!(",idle={st},exit_ns={x}"));
+            if let Some(r) = w.runnable { idle += &format!(",runnable_ns={r}"); }
+            return (format!("ev={},next={},ns={off}{idle}", w.out, w.who), "off_cpu");
         }
         let soft_side = soft > irq;
         let h = b.handlers.iter().filter(|h| h.2.starts_with("softirq:") == soft_side).max_by_key(|x| x.1 - x.0).unwrap();
@@ -194,7 +227,7 @@ mod tests {
         k.event(2, 100, sw(7, 9, "thief"));
         k.event(2, 500, sw(9, 7, "victim"));
         let b = k.explain(7, &[2], 50, 600);
-        assert_eq!(b.off_cpu, vec![Off { out: 100, back: 500, who: "thief".into(), from: 2, to: 2 }]);
+        assert_eq!(b.off_cpu, vec![Off { out: 100, back: 500, who: "thief".into(), from: 2, to: 2, idle: None, runnable: None }]);
         assert_eq!(b.kernel_ns, 400);
         assert_eq!(k.explain(9, &[2], 50, 600).off_cpu, vec![]); // the thief was never switched out and back in
     }
@@ -206,6 +239,23 @@ mod tests {
         k.event(3, 104, sw(50, 9, "thief"));       // then the thief takes the core
         k.event(3, 500, sw(9, 7, "victim"));       // victim back
         assert_eq!(k.explain(7, &[3], 0, 600).off_cpu[0].who, "thief");
+    }
+
+    #[test]
+    fn idle_state_and_wake_time() {
+        let mut k = Kernel::default();
+        k.event(2, 100, sw(7, 0, "swapper/2"));        // victim sleeps
+        k.event(2, 110, Event::Idle(Some("C1E".into())));
+        k.event(2, 150, Event::Idle(None));
+        k.event(2, 160, Event::Idle(Some("C10".into()))); // the long, deep one
+        k.event(2, 900, Event::Idle(None));
+        k.event(2, 905, Event::Wakeup { tid: 7 });
+        k.event(2, 910, sw(0, 50, "other"));            // someone else runs first
+        k.event(2, 960, sw(50, 7, "victim"));           // victim back: woke at 905, ran at 960
+        let b = k.explain(7, &[2], 0, 1000);
+        assert_eq!(b.off_cpu[0].idle, Some(("C10".into(), 10))); // core woke at 900, first task ran at 910
+        assert_eq!(b.off_cpu[0].runnable, Some(55));
+        assert!(verdict(&b, 900, None, None, None).0.contains("idle=C10,exit_ns=10,runnable_ns=55"));
     }
 
     #[test]

@@ -32,9 +32,13 @@ pub enum Event {
     /// Hard IRQ handler, softirq, or an irq_vectors entry (timer, IPIs...).
     Enter(String),
     Exit,
+    /// The core entered idle state `name` (C1E, C6...), or left idle (`None`).
+    Idle(Option<String>),
+    /// Thread `tid` was made runnable.
+    Wakeup { tid: u32 },
 }
 
-enum Kind { Switch { prev_pid: usize, next_pid: usize, next_comm: usize }, Fault, Irq { name: usize }, Softirq { vec: usize }, Vector(String), Exit }
+enum Kind { Switch { prev_pid: usize, next_pid: usize, next_comm: usize }, Fault, Irq { name: usize }, Softirq { vec: usize }, Vector(String), Exit, Idle { state: usize }, Wakeup { pid: usize } }
 
 fn offset(fmt: &str, field: &str) -> usize {
     fmt.lines().find(|l| l.contains(&format!(" {field};")) || l.contains(&format!(" {field}[")))
@@ -42,7 +46,7 @@ fn offset(fmt: &str, field: &str) -> usize {
         .unwrap_or_else(|| panic!("field {field} is not in the event format"))
 }
 
-pub struct Kernel { base: *mut u8, data: usize, size: u64, kinds: std::collections::HashMap<u16, Kind>, pub lost: u64, _fds: Vec<i32>, pub clock: Option<crate::clock::Clock>, pub skipped: Vec<String> }
+pub struct Kernel { base: *mut u8, data: usize, size: u64, kinds: std::collections::HashMap<u16, Kind>, pub lost: u64, _fds: Vec<i32>, pub clock: Option<crate::clock::Clock>, pub skipped: Vec<String>, idle_names: Vec<String> }
 // SAFETY: only the parasite reads the ring; the kernel writes the other side
 unsafe impl Send for Kernel {}
 
@@ -51,7 +55,7 @@ impl Kernel {
     pub fn open(cpu: i32) -> Result<Kernel, String> {
         let root = "/sys/kernel/tracing/events";
         let mut names = vec!["sched/sched_switch".to_string(), "exceptions/page_fault_user".into(), "irq/irq_handler_entry".into(),
-            "irq/irq_handler_exit".into(), "irq/softirq_entry".into(), "irq/softirq_exit".into()];
+            "irq/irq_handler_exit".into(), "irq/softirq_entry".into(), "irq/softirq_exit".into(), "power/cpu_idle".into(), "sched/sched_wakeup".into()];
         let mut v: Vec<String> = std::fs::read_dir(format!("{root}/irq_vectors")).map_err(|e| format!("cannot read tracefs: {e}"))?
             .filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.ends_with("_entry") || n.ends_with("_exit")).collect();
         v.sort();
@@ -66,6 +70,8 @@ impl Kernel {
             let kind = match n.as_str() {
                 "sched/sched_switch" => Kind::Switch { prev_pid: offset(&fmt, "prev_pid"), next_pid: offset(&fmt, "next_pid"), next_comm: offset(&fmt, "next_comm") },
                 "irq/irq_handler_exit" | "irq/softirq_exit" => Kind::Exit,
+                "power/cpu_idle" => Kind::Idle { state: offset(&fmt, "state") },
+                "sched/sched_wakeup" => Kind::Wakeup { pid: offset(&fmt, "pid") },
                 x if x.ends_with("_exit") => Kind::Exit,
                 "exceptions/page_fault_user" => Kind::Fault,
                 "irq/irq_handler_entry" => Kind::Irq { name: offset(&fmt, "name") },
@@ -78,7 +84,7 @@ impl Kernel {
             let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, &a as *const Attr, -1i32, cpu, -1i32, 0u64) } as i32;
             if fd < 0 {
                 let err = std::io::Error::last_os_error();
-                if !n.starts_with("irq_vectors/") { return Err(format!("perf_event_open({n}) failed: {err}")); }
+                if !n.starts_with("irq_vectors/") && n != "power/cpu_idle" && n != "sched/sched_wakeup" { return Err(format!("perf_event_open({n}) failed: {err}")); }
                 skipped.push(n.clone());
                 continue;
             }
@@ -107,7 +113,10 @@ impl Kernel {
         let size = if size == 0 { (DATA_PAGES * PAGE) as u64 } else { size };
         // SAFETY: base is the live control page of the first event
         let clock = unsafe { crate::clock::Clock::from_page(base) };
-        Ok(Kernel { base, data, size, kinds, lost: 0, _fds: fds, clock, skipped })
+                // idle state names for this core, in index order (state0 = POLL, state1 = C1E, ...)
+        let idle_names = (0..16).map_while(|i| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpuidle/state{i}/name")).ok())
+            .map(|s| crate::field(s.trim())).collect();
+        Ok(Kernel { base, data, size, kinds, lost: 0, _fds: fds, clock, skipped, idle_names })
     }
 
     // SAFETY (both): data_head at 1024 and data_tail at 1032 of the control page, 8-byte aligned
@@ -159,6 +168,8 @@ impl Kernel {
             Kind::Softirq { vec } => Event::Enter(format!("softirq:{}", SOFTIRQ.get(raw_u32(*vec) as usize).unwrap_or(&"?"))),
             Kind::Vector(n) => Event::Enter(if n == "local_timer" { "timer".into() } else { n.clone() }),
             Kind::Exit => Event::Exit,
+            Kind::Wakeup { pid } => Event::Wakeup { tid: raw_u32(*pid) },
+            Kind::Idle { state } => { let s = raw_u32(*state); Event::Idle((s != u32::MAX).then(|| self.idle_names.get(s as usize).cloned().unwrap_or_else(|| format!("state{s}")))) }
         };
         Some((time, e))
     }

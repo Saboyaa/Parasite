@@ -52,6 +52,16 @@ fn main() {
     match sc {
         'a' | 'b' | 'c' | 'd' => plain(n, &mut key, sc),
         'i' | 'n' => plain(n, &mut key, 'd'),
+        'o' => {
+            // 1 in 1,000 operations blocks for 1 ms inside the piece: the core goes idle, then must wake up
+            attach_or_die();
+            for i in 0..n / 2 {
+                let sabotage = i % 1000 == 999;
+                let p = piece!("op");
+                spin_work(150, i);
+                if sabotage { std::thread::sleep(Duration::from_millis(1)); writeln!(key, "{} off_cpu", p.start_tsc()).unwrap(); }
+            }
+        }
         'e' => {
             let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'd') });
             plain(n, &mut std::io::sink(), 'd');

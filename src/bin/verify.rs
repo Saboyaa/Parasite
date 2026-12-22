@@ -60,7 +60,7 @@ fn main() {
     let fake = args.iter().any(|a| a == "--fake");
     let live = !args.iter().any(|a| a == "--no-kernel");
     let mut chosen: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(|s| s.as_str()).collect();
-    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m", "n"]; }
+    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m", "n", "o"]; }
     let clk = Clock::open().expect("clock");
     let dir = std::env::temp_dir().join(format!("parasite-verify-{}", std::process::id())).display().to_string();
     std::fs::create_dir_all(&dir).unwrap();
@@ -200,6 +200,16 @@ fn main() {
                 let ratio = (cn / near_time.max(1.0)) / (cf.max(1.0) / (span - near_time).max(1.0));
                 println!("    near a switch: {} slow ops; slow_clock {:.0}x more frequent near switches than away", hit.len(), ratio);
                 row(sc, "clock switch: explained, slow_clock >=5x", hit.len(), f, f64::NAN, lost, hit.len() >= 20 && f >= 0.95 && ratio >= 5.0 && unproven == 0 && lost == 0);
+            }
+            "o" => {
+                let (n, f) = found("off_cpu", &|s| s.ev.contains("idle=") && s.ev.contains("exit_ns=") && s.ev.contains("runnable_ns="));
+                let num = |k: &str| { let mut v: Vec<u64> = slow.iter().filter_map(|s| s.ev.split(',').find_map(|x| x.strip_prefix(k)).and_then(|x| x.parse().ok())).collect(); v.sort(); v };
+                let (wake, run) = (num("exit_ns="), num("runnable_ns="));
+                let mut st: Vec<&str> = slow.iter().filter_map(|s| s.ev.split(',').find_map(|x| x.strip_prefix("idle="))).collect();
+                st.sort(); st.dedup();
+                if !wake.is_empty() && !run.is_empty() { println!("    idle states seen: {}; core wake-up (idle exit to first task): median {} ns, p90 {} ns; woken to running: median {} ns, p90 {} ns",
+                    st.join(" "), wake[wake.len() / 2], wake[wake.len() * 9 / 10], run[run.len() / 2], run[run.len() * 9 / 10]); }
+                row(sc, "blocked 1 ms: idle state, exit, runnable", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0);
             }
             "l" => { let (n, f) = found("cache_miss", &|s| s.ev.contains("llc_misses=")); row(sc, "hw: random reads -> cache_miss", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
             "m" => { let (n, f) = found("more_work", &|s| s.ev.contains("instructions=")); row(sc, "hw: 50x work -> more_work", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
