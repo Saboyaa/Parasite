@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="430" viewBox="0 0 820 430" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">What happens on a core after its frequency is changed</title>
+<desc id="d">Slow operations by time since a frequency switch, 3 runs, 522 switches. 0 to 50 microseconds: IPI and untraced kernel work. 50 to 125 microseconds: core clock stopped.</desc>
+<rect width="820" height="430" fill="#0d1117"/>
+<text x="64" y="28" font-size="17" font-weight="600" fill="#efefef">What happens on a core after its frequency is changed</text>
+<text x="64" y="48" font-size="12.5" fill="#9c9c9c">Slow operations by time since the switch, as the parasite explained them · 3 runs, 522 switches · i7-1265U, core 2</text>
+<rect x="64" y="62" width="11" height="11" rx="2" fill="#338ced"/><text x="80" y="72" font-size="12" fill="#efefef">IPI from the kernel</text>
+<rect x="211.39999999999998" y="62" width="11" height="11" rx="2" fill="#e76624"/><text x="227.39999999999998" y="72" font-size="12" fill="#efefef">untraced kernel work</text>
+<rect x="365.4" y="62" width="11" height="11" rx="2" fill="#00a888"/><text x="381.4" y="72" font-size="12" fill="#efefef">core clock stopped</text>
+<rect x="506.2" y="62" width="11" height="11" rx="2" fill="#5b6068"/><text x="522.2" y="72" font-size="12" fill="#efefef">other causes</text>
+<line x1="64" x2="796" y1="374.0" y2="374.0" stroke="#2a2f37" stroke-width="1"/>
+<text x="56" y="378.0" font-size="11" text-anchor="end" fill="#9c9c9c">0</text>
+<line x1="64" x2="796" y1="311.0" y2="311.0" stroke="#2a2f37" stroke-width="1"/>
+<text x="56" y="315.0" font-size="11" text-anchor="end" fill="#9c9c9c">100</text>
+<line x1="64" x2="796" y1="248.0" y2="248.0" stroke="#2a2f37" stroke-width="1"/>
+<text x="56" y="252.0" font-size="11" text-anchor="end" fill="#9c9c9c">200</text>
+<line x1="64" x2="796" y1="185.0" y2="185.0" stroke="#2a2f37" stroke-width="1"/>
+<text x="56" y="189.0" font-size="11" text-anchor="end" fill="#9c9c9c">300</text>
+<line x1="64" x2="796" y1="122.0" y2="122.0" stroke="#2a2f37" stroke-width="1"/>
+<text x="56" y="126.0" font-size="11" text-anchor="end" fill="#9c9c9c">400</text>
+<text x="16" y="248.0" font-size="11.5" fill="#9c9c9c" transform="rotate(-90 16 248.0)" text-anchor="middle">slow operations</text>
+<path d="M102.6 118 v-6 H245.0 v6" fill="none" stroke="#9c9c9c" stroke-width="1"/>
+<text x="173.8" y="108" font-size="11.5" text-anchor="middle" fill="#efefef">kernel applies it (IPI)</text>
+<path d="M285.6 118 v-6 H464.6 v6" fill="none" stroke="#9c9c9c" stroke-width="1"/>
+<text x="375.1" y="108" font-size="11.5" text-anchor="middle" fill="#efefef">clock stops</text>
+<rect x="65.5" y="373.4" width="33.6" height="1.0" fill="#00a888"><title>0–10 µs: core clock stopped 1</title></rect>
+<rect x="102.1" y="371.5" width="33.6" height="1.0" fill="#338ced"><title>10–20 µs: IPI from the kernel 4</title></rect>
+<rect x="102.1" y="369.6" width="33.6" height="1.0" fill="#e76624"><title>10–20 µs: untraced kernel work 3</title></rect>
+<rect x="102.1" y="368.3" width="33.6" height="1.0" fill="#00a888"><title>10–20 µs: core clock stopped 2</title></rect>
+<rect x="102.1" y="365.8" width="33.6" height="2.5" fill="#5b6068"><title>10–20 µs: other causes 4</title></rect>
+<rect x="138.7" y="325.5" width="33.6" height="46.5" fill="#338ced"><title>20–30 µs: IPI from the kernel 77</title></rect>
+<rect x="138.7" y="281.4" width="33.6" height="42.1" fill="#e76624"><title>20–30 µs: untraced kernel work 70</title></rect>
+<rect x="138.7" y="280.8" width="33.6" height="1.0" fill="#00a888"><title>20–30 µs: core clock stopped 1</title></rect>
+<rect x="138.7" y="278.2" width="33.6" height="2.5" fill="#5b6068"><title>20–30 µs: other causes 4</title></rect>
+<rect x="175.3" y="287.7" width="33.6" height="84.3" fill="#338ced"><title>30–40 µs: IPI from the kernel 137</title></rect>
+<rect x="175.3" y="145.9" width="33.6" height="139.8" fill="#e76624"><title>30–40 µs: untraced kernel work 225</title></rect>
+<rect x="175.3" y="145.3" width="33.6" height="1.0" fill="#00a888"><title>30–40 µs: core clock stopped 1</title></rect>
+<path d="M175.3 145.3 V144.3 Q175.3 140.3 179.3 140.3 H204.9 Q208.9 140.3 208.9 144.3 V145.3 Z" fill="#5b6068"><title>30–40 µs: other causes 8</title></path>
+<rect x="211.9" y="369.0" width="33.6" height="3.0" fill="#338ced"><title>40–50 µs: IPI from the kernel 8</title></rect>
+<rect x="211.9" y="346.3" width="33.6" height="20.7" fill="#e76624"><title>40–50 µs: untraced kernel work 36</title></rect>
+<rect x="211.9" y="345.0" width="33.6" height="1.3" fill="#5b6068"><title>40–50 µs: other causes 2</title></rect>
+<rect x="248.5" y="372.1" width="33.6" height="1.0" fill="#338ced"><title>50–60 µs: IPI from the kernel 3</title></rect>
+<rect x="248.5" y="369.0" width="33.6" height="1.2" fill="#e76624"><title>50–60 µs: untraced kernel work 5</title></rect>
+<rect x="248.5" y="365.2" width="33.6" height="1.8" fill="#00a888"><title>50–60 µs: core clock stopped 6</title></rect>
+<rect x="248.5" y="363.3" width="33.6" height="1.9" fill="#5b6068"><title>50–60 µs: other causes 3</title></rect>
+<rect x="285.1" y="372.7" width="33.6" height="1.0" fill="#e76624"><title>60–70 µs: untraced kernel work 2</title></rect>
+<rect x="285.1" y="358.9" width="33.6" height="11.9" fill="#00a888"><title>60–70 µs: core clock stopped 22</title></rect>
+<rect x="285.1" y="357.0" width="33.6" height="1.9" fill="#5b6068"><title>60–70 µs: other causes 3</title></rect>
+<rect x="321.7" y="328.6" width="33.6" height="43.4" fill="#00a888"><title>70–80 µs: core clock stopped 72</title></rect>
+<rect x="321.7" y="326.8" width="33.6" height="1.9" fill="#5b6068"><title>70–80 µs: other causes 3</title></rect>
+<rect x="358.3" y="308.5" width="33.6" height="63.5" fill="#00a888"><title>80–90 µs: core clock stopped 104</title></rect>
+<rect x="358.3" y="306.6" width="33.6" height="1.9" fill="#5b6068"><title>80–90 µs: other causes 3</title></rect>
+<rect x="394.9" y="331.8" width="33.6" height="40.2" fill="#00a888"><title>90–100 µs: core clock stopped 67</title></rect>
+<rect x="394.9" y="329.9" width="33.6" height="1.9" fill="#5b6068"><title>90–100 µs: other causes 3</title></rect>
+<rect x="431.5" y="364.6" width="33.6" height="7.4" fill="#00a888"><title>100–110 µs: core clock stopped 15</title></rect>
+<rect x="431.5" y="362.0" width="33.6" height="2.5" fill="#5b6068"><title>100–110 µs: other causes 4</title></rect>
+<rect x="468.1" y="372.7" width="33.6" height="1.0" fill="#00a888"><title>110–120 µs: core clock stopped 2</title></rect>
+<rect x="468.1" y="369.6" width="33.6" height="3.2" fill="#5b6068"><title>110–120 µs: other causes 5</title></rect>
+<rect x="504.7" y="372.1" width="33.6" height="1.0" fill="#00a888"><title>120–130 µs: core clock stopped 3</title></rect>
+<rect x="504.7" y="370.9" width="33.6" height="1.3" fill="#5b6068"><title>120–130 µs: other causes 2</title></rect>
+<rect x="541.3" y="369.6" width="33.6" height="2.4" fill="#00a888"><title>130–140 µs: core clock stopped 7</title></rect>
+<rect x="541.3" y="367.7" width="33.6" height="1.9" fill="#5b6068"><title>130–140 µs: other causes 3</title></rect>
+<rect x="577.9" y="373.4" width="33.6" height="1.0" fill="#00a888"><title>140–150 µs: core clock stopped 1</title></rect>
+<rect x="577.9" y="371.5" width="33.6" height="1.9" fill="#5b6068"><title>140–150 µs: other causes 3</title></rect>
+<rect x="614.5" y="370.9" width="33.6" height="1.1" fill="#00a888"><title>150–160 µs: core clock stopped 5</title></rect>
+<rect x="614.5" y="369.0" width="33.6" height="1.9" fill="#5b6068"><title>150–160 µs: other causes 3</title></rect>
+<rect x="651.1" y="372.7" width="33.6" height="1.0" fill="#00a888"><title>160–170 µs: core clock stopped 2</title></rect>
+<rect x="651.1" y="372.1" width="33.6" height="1.0" fill="#5b6068"><title>160–170 µs: other causes 1</title></rect>
+<rect x="687.7" y="371.5" width="33.6" height="2.5" fill="#5b6068"><title>170–180 µs: other causes 4</title></rect>
+<rect x="724.3" y="372.1" width="33.6" height="1.0" fill="#00a888"><title>180–190 µs: core clock stopped 3</title></rect>
+<rect x="724.3" y="370.2" width="33.6" height="1.9" fill="#5b6068"><title>180–190 µs: other causes 3</title></rect>
+<rect x="760.9" y="372.1" width="33.6" height="1.0" fill="#00a888"><title>190–200 µs: core clock stopped 3</title></rect>
+<rect x="760.9" y="368.3" width="33.6" height="3.8" fill="#5b6068"><title>190–200 µs: other causes 6</title></rect>
+<line x1="64" x2="796" y1="374.0" y2="374.0" stroke="#9c9c9c" stroke-width="1"/>
+<text x="64.0" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">0</text>
+<text x="155.5" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">25</text>
+<text x="247.0" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">50</text>
+<text x="338.5" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">75</text>
+<text x="430.0" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">100</text>
+<text x="521.5" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">125</text>
+<text x="613.0" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">150</text>
+<text x="704.5" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">175</text>
+<text x="796.0" y="392" font-size="11" text-anchor="middle" fill="#9c9c9c">200</text>
+<text x="430.0" y="416" font-size="11.5" text-anchor="middle" fill="#9c9c9c">microseconds after the switch</text>
+</svg>

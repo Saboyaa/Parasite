@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320" role="img" aria-label="parasite mascot: a small tick holding on to a CPU chip, with a stopwatch">
+  <title>parasite</title>
+  <!-- CPU chip -->
+  <g fill="#9aa4b1">
+    <rect x="86" y="196" width="10" height="22" rx="3"/><rect x="116" y="196" width="10" height="22" rx="3"/><rect x="146" y="196" width="10" height="22" rx="3"/><rect x="176" y="196" width="10" height="22" rx="3"/><rect x="206" y="196" width="10" height="22" rx="3"/>
+    <rect x="86" y="290" width="10" height="22" rx="3"/><rect x="116" y="290" width="10" height="22" rx="3"/><rect x="146" y="290" width="10" height="22" rx="3"/><rect x="176" y="290" width="10" height="22" rx="3"/><rect x="206" y="290" width="10" height="22" rx="3"/>
+    <rect x="44" y="226" width="22" height="10" rx="3"/><rect x="44" y="252" width="22" height="10" rx="3"/><rect x="44" y="278" width="22" height="10" rx="3"/>
+    <rect x="236" y="226" width="22" height="10" rx="3"/><rect x="236" y="252" width="22" height="10" rx="3"/><rect x="236" y="278" width="22" height="10" rx="3"/>
+  </g>
+  <rect x="62" y="212" width="178" height="82" rx="14" fill="#2b3440"/>
+  <rect x="80" y="226" width="142" height="54" rx="8" fill="#3a4554"/>
+  <text x="151" y="259" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="15" fill="#9aa4b1" text-anchor="middle">CORE 9</text>
+  <!-- legs gripping the chip -->
+  <g stroke="#7a2f12" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M118 176 Q90 186 82 214"/><path d="M128 186 Q108 202 104 222"/>
+    <path d="M184 176 Q212 186 220 214"/><path d="M174 186 Q194 202 198 222"/>
+    <path d="M114 150 Q84 146 70 166"/><path d="M188 150 Q218 146 232 166"/>
+  </g>
+  <!-- body -->
+  <ellipse cx="151" cy="156" rx="52" ry="46" fill="#e76624"/>
+  <ellipse cx="151" cy="166" rx="38" ry="28" fill="#f4894f"/>
+  <!-- head -->
+  <circle cx="151" cy="104" r="34" fill="#c4521a"/>
+  <!-- eyes -->
+  <circle cx="137" cy="100" r="11" fill="#ffffff"/><circle cx="165" cy="100" r="11" fill="#ffffff"/>
+  <circle cx="140" cy="102" r="5.5" fill="#191919"/><circle cx="168" cy="102" r="5.5" fill="#191919"/>
+  <circle cx="142" cy="99.5" r="1.8" fill="#ffffff"/><circle cx="170" cy="99.5" r="1.8" fill="#ffffff"/>
+  <path d="M141 118 Q151 125 161 118" stroke="#191919" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <!-- stopwatch in one front leg -->
+  <path d="M190 128 Q214 116 226 100" stroke="#7a2f12" stroke-width="7" stroke-linecap="round" fill="none"/>
+  <rect x="232" y="48" width="12" height="10" rx="2" fill="#2b3440"/>
+  <circle cx="238" cy="86" r="28" fill="#ffffff" stroke="#2b3440" stroke-width="6"/>
+  <path d="M238 86 V68" stroke="#2b3440" stroke-width="4" stroke-linecap="round"/>
+  <path d="M238 86 L250 94" stroke="#257de0" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="238" cy="86" r="3.5" fill="#2b3440"/>
+</svg>

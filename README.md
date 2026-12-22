@@ -1,8 +1,45 @@
-# parasite
+<p align="center">
+  <img src="docs/mascot.svg" width="180" alt="parasite mascot: a small tick holding on to a CPU chip, with a stopwatch">
+</p>
 
-Takes one CPU core, watches the cores your program runs on, and tells you **where every nanosecond of each operation went**: your own code, its children, or the kernel (preempted and by whom, interrupts, softirqs, page faults, migrations). Every accusation carries the kernel event that proves it.
+<h1 align="center">parasite</h1>
+
+<p align="center">
+  <b>Where every nanosecond of each operation went: your code, or the kernel, with the event that proves it.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Saboyaa/Parasite/actions/workflows/ci.yml"><img src="https://github.com/Saboyaa/Parasite/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20x86--64-blue" alt="Linux x86-64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+</p>
+
+Takes one CPU core, watches the cores your program runs on, and tells you **where every nanosecond of each operation went**: your own code, its children, or the kernel (preempted and by whom, interrupts, softirqs, page faults, migrations, idle states, clock stops). Every accusation carries the kernel event that proves it.
 
 Built for latency-critical Rust services (trading systems, packet processing) to be run for seconds at a time, for example on the production machine outside market hours with replayed traffic.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/freq-switch-dark.svg">
+  <img src="docs/freq-switch-light.svg" alt="Stacked bar chart of slow operations by microseconds after a CPU frequency switch: 20 to 50 microseconds, mostly an IPI from the kernel and untraced kernel work; 60 to 110 microseconds, the core clock stopped. 3 runs, 522 switches.">
+</picture>
+
+*One thing it found: changing a core's frequency costs twice. The kernel interrupts the core to apply it (20–50 µs later), then the hardware stops the core's clock (60–110 µs later). Data: [`docs/freq-switch.csv`](docs/freq-switch.csv), made by [`docs/make_chart.py`](docs/make_chart.py) from scenario N.*
+
+```
+$ parasite report run.txt
+piece    cpu        n   p50   p99  p99.9     max  own p50  own p99  kernel%  faults  migr  slow
+op         2  4000000   224   260    480  594951      216      254   4.761%       0     0  1146
+
+slow operations by cause:
+piece    cause        count    total ns  examples
+op       interrupt      733     4076778  name=timer name=call_function
+op       off_cpu        107    41854525  next=thief next=kworker/2:2 next=irq/181-iwlwifi
+op       softirq         94     1057650  name=softirq:TIMER name=softirq:SCHED name=softirq:RCU name=softirq:NET_RX
+op       unexplained    212      466611
+```
+*Real output from scenario A (a planted thief stealing the core), trimmed to fit.*
+
+## Architecture
 
 ```
  your program (cores 2,3)                         parasite (core 9)

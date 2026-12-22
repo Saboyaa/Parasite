@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build everything (library, binaries, Tokio example)
+        run: cargo build --release --all-targets
+      - name: Unit tests (matching logic, report fields)
+        run: cargo test --release --lib
+      - name: Lint
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Marks compile out without the feature
+        run: cargo build --release --lib --no-default-features
+      # The end-to-end check (./run.sh, verify) needs kernel tracepoints and pinned cores,
+      # which hosted runners do not allow. Run it on a real Linux machine; see README.

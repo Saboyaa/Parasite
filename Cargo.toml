@@ -1,6 +1,6 @@
 [package]
 name = "parasite"
-version = "0.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Takes one CPU core for a few seconds, watches another core, and says why each slow operation was slow."
 license = "MIT"
