@@ -104,16 +104,17 @@ impl Kernel {
 
     /// Forgets everything that ended before `t`.
     pub fn prune(&mut self, t: u64) {
-        for q in self.handlers.values_mut() { while q.front().map_or(false, |h| h.1 < t && h.0 + MAX_HANDLER_NS < t) { q.pop_front(); } }
-        for q in self.off.values_mut() { while q.front().map_or(false, |x| x.back < t) { q.pop_front(); } }
-        for q in self.faults.values_mut() { while q.front().map_or(false, |x| *x < t) { q.pop_front(); } }
+        for q in self.handlers.values_mut() { while q.front().is_some_and(|h| h.1 < t && h.0 + MAX_HANDLER_NS < t) { q.pop_front(); } }
+        for q in self.off.values_mut() { while q.front().is_some_and(|x| x.back < t) { q.pop_front(); } }
+        for q in self.faults.values_mut() { while q.front().is_some_and(|x| *x < t) { q.pop_front(); } }
         self.off.retain(|_, q| !q.is_empty());
         self.faults.retain(|_, q| !q.is_empty());
     }
 }
 
 /// Hardware counters for one operation next to what is typical for its piece (learned from non-slow ones).
-pub struct Hw { pub misses: f64, pub typ_misses: f64, pub instr: f64, pub typ_instr: f64, pub cpt: f64, pub typ_cpt: f64, pub known: bool }
+pub struct Hw { pub misses: f64, pub typ_misses: f64, pub instr: f64, pub typ_instr: f64, pub cpt: f64, pub typ_cpt: f64,
+    pub kcycles: f64, pub typ_kcycles: f64, pub cycles: f64, pub typ_cycles: f64, pub known: bool }
 
 /// The verdict for one slow operation: (evidence, cause). Every accusation names its event.
 /// `excess` is how much longer than normal it took; `child` is the slowest child's (name, excess).
@@ -137,6 +138,11 @@ pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: 
     if let Some(t) = b.faults.first() { return (format!("ev={t},count={}", b.faults.len()), "page_fault"); }
     // No kernel event: ask the CPU's own counters, if they were on.
     if let Some(h) = hw.filter(|h| h.known) {
+        // the extra cycles were spent in kernel mode, yet no tracepoint fired: NMIs, irq_work, and the like
+        let extra = h.cycles - h.typ_cycles;
+        if extra > 0.0 && h.kcycles - h.typ_kcycles >= 0.5 * extra {
+            return (format!("ev=pmu,kernel_cycles={:.0},typical={:.0},extra_cycles={extra:.0}", h.kcycles, h.typ_kcycles), "hidden_kernel");
+        }
         if h.misses >= 20.0 && h.misses >= 4.0 * h.typ_misses + 10.0 {
             return (format!("ev=pmu,llc_misses={:.0},typical={:.1}", h.misses, h.typ_misses), "cache_miss");
         }
@@ -146,6 +152,10 @@ pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: 
         if h.cpt <= 0.8 * h.typ_cpt {
             return (format!("ev=pmu,cycles_per_tsc={:.2},typical={:.2}", h.cpt, h.typ_cpt), "slow_clock");
         }
+    }
+    // Still unexplained: keep whatever the counters saw, so the cause can be found later.
+    if let Some(h) = hw.filter(|h| h.known) {
+        return (format!("pmu,cycles_per_tsc={:.2}/{:.2},instructions={:.0}/{:.0},llc_misses={:.0}/{:.1}", h.cpt, h.typ_cpt, h.instr, h.typ_instr, h.misses, h.typ_misses), "unexplained");
     }
     ("-".into(), "unexplained")
 }
@@ -201,12 +211,14 @@ mod tests {
     #[test]
     fn hardware_verdicts() {
         let b = Breakdown::default();
-        let h = |mis: f64, ins: f64, cpt: f64| Hw { misses: mis, typ_misses: 1.0, instr: ins, typ_instr: 1000.0, cpt, typ_cpt: 1.2, known: true };
+        let h = |mis: f64, ins: f64, cpt: f64| Hw { misses: mis, typ_misses: 1.0, instr: ins, typ_instr: 1000.0, cpt, typ_cpt: 1.2,
+            kcycles: 0.0, typ_kcycles: 0.0, cycles: 2000.0, typ_cycles: 1500.0, known: true };
         assert_eq!(verdict(&b, 900, None, None, Some(&h(300.0, 1000.0, 1.2))).1, "cache_miss");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 50000.0, 1.2))).1, "more_work");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 0.6))).1, "slow_clock");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 1.2))).1, "unexplained");
         assert_eq!(verdict(&b, 900, None, None, Some(&Hw { known: false, ..h(300.0, 1000.0, 1.2) })).1, "unexplained");
+        assert_eq!(verdict(&b, 900, None, None, Some(&Hw { kcycles: 400.0, ..h(1.0, 1000.0, 1.2) })).1, "hidden_kernel");
     }
 
     #[test]

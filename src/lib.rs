@@ -53,11 +53,12 @@ pub struct Ticket {
     pub end_cpu: u16,
     /// Async pieces: TSC cycles spent being polled (the rest of the span was waiting).
     pub running: u32,
-    /// With hardware counters on: core cycles, instructions and last-level cache misses during the piece.
-    pub hw: [u32; 3],
-    /// Async pieces: how many times the future was polled.
-    pub polls: u32,
+    /// With FLAG_HW: core cycles, instructions, last-level cache misses, kernel-mode cycles.
+    /// With FLAG_ASYNC: hw[0] is the number of polls (async pieces carry no counters). Keeps the ticket at 48 bytes.
+    pub hw: [u32; 4],
 }
+impl Ticket { pub fn polls(&self) -> u32 { if self.flags & FLAG_ASYNC != 0 { self.hw[0] } else { 0 } } }
+const _: () = assert!(std::mem::size_of::<Ticket>() == 48);
 pub const FLAG_ASYNC: u8 = 1;
 pub const FLAG_HW: u8 = 2;
 

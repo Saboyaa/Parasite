@@ -9,10 +9,13 @@ extern "C" {
     fn mmap(a: *mut u8, n: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut u8;
 }
 
-/// Generic hardware events: CPU_CYCLES, INSTRUCTIONS, CACHE_MISSES (last level).
-const EVENTS: [u64; 3] = [0, 1, 3];
+/// Generic hardware events: CPU_CYCLES, INSTRUCTIONS, CACHE_MISSES (last level), and CPU_CYCLES again
+/// counting only kernel mode: kernel work no tracepoint showed (NMIs, irq_work...) lands there.
+const EVENTS: [(u64, u64); 4] = [(0, 0), (1, 0), (3, 0), (0, EXCLUDE_USER)];
+const EXCLUDE_USER: u64 = 1 << 4;
+pub const N: usize = 4;
 
-pub struct Counters { pages: [*const u8; 3] }
+pub struct Counters { pages: [*const u8; N] }
 
 /// PMU type for the core this thread runs on, for hybrid CPUs (0 = generic hardware type).
 fn pmu_type() -> u64 {
@@ -33,10 +36,12 @@ impl Counters {
         #[repr(C)]
         struct Attr { kind: u32, size: u32, config: u64, rest: [u64; 13] }
         let ext = pmu_type() << 32;
-        let mut pages = [std::ptr::null(); 3];
-        for (i, ev) in EVENTS.iter().enumerate() {
+        let mut pages = [std::ptr::null(); N];
+        for (i, (ev, flags)) in EVENTS.iter().enumerate() {
             // PERF_TYPE_HARDWARE with the hybrid PMU in the upper config bits; pid=0, cpu=-1: this thread anywhere
-            let a = Attr { kind: 0, size: 128, config: ev | ext, rest: [0; 13] };
+            let mut rest = [0u64; 13];
+            rest[3] = *flags; // attr.flags sits at byte 40
+            let a = Attr { kind: 0, size: 128, config: ev | ext, rest };
             // SAFETY: attr is 128 bytes and outlives the call
             let fd = unsafe { syscall(298, &a as *const Attr, 0i32, -1i32, -1i32, 0u64) } as i32;
             if fd < 0 { return Err(format!("hardware counter {ev}: {}", std::io::Error::last_os_error())); }
@@ -52,8 +57,8 @@ impl Counters {
 
     /// Current values, or None if the kernel says user rdpmc is not possible right now.
     #[inline(always)]
-    pub fn read(&self) -> Option<[u64; 3]> {
-        let mut out = [0u64; 3];
+    pub fn read(&self) -> Option<[u64; N]> {
+        let mut out = [0u64; N];
         for (i, p) in self.pages.iter().enumerate() {
             // SAFETY: each page is a live perf_event_mmap_page; fields read under its seqlock as the ABI documents
             unsafe {

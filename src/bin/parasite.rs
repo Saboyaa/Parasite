@@ -18,7 +18,7 @@ const MERGE_NS: u64 = 1_000_000;
 
 #[derive(Default)]
 struct Stats { p50: u64, dur: Histogram, own: Histogram, kernel: u64, off: u64, irq: u64, soft: u64, faults: u64, migrated: u64, crossed: u64, slow: u64,
-    wait: u64, run: u64, typ: [f64; 3], hw_n: u64, hw_sum: [f64; 3] }
+    wait: u64, run: u64, typ: [f64; 3], typ_k: f64, typ_c: f64, hw_n: u64, hw_sum: [f64; 3] }
 
 /// Per ring: pending tickets and, per depth, what the children of the open parent did.
 struct Thread { ring: Ring, tid: u32, mark_cost_ns: u64, pending: VecDeque<Ticket>, kids: Vec<Kids> }
@@ -83,15 +83,15 @@ fn main() {
         loop {
             let next = queues.iter().enumerate().filter_map(|(i, q)| q.front().map(|e| (e.0, i))).min();
             match next {
-                Some((t, i)) if t < cutoff || exited_at.is_some() || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s) => {
+                Some((t, i)) if t < cutoff || exited_at.is_some() || for_s.is_some_and(|s| t0.elapsed().as_secs_f64() > s) => {
                     let (t, e) = queues[i].pop_front().unwrap();
                     acc.event(kernels[i].0, t, e);
                 }
                 _ => break,
             }
         }
-        let finishing = exited_at.map_or(false, |t| t.elapsed() > Duration::from_millis(20))
-            || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s + 0.05);
+        let finishing = exited_at.is_some_and(|t| t.elapsed() > Duration::from_millis(20))
+            || for_s.is_some_and(|s| t0.elapsed().as_secs_f64() > s + 0.05);
         for th in threads.iter_mut() {
             // judge at most this many per thread per loop, so every ring is drained often and never fills
             let mut budget = 4096;
@@ -106,7 +106,7 @@ fn main() {
                 let dur = e.saturating_sub(s);
                 let st = stats.entry((t.piece as u32) << 16 | t.end_cpu as u32).or_default();
                 // the p50 moves slowly: recompute it every 1,024 operations instead of scanning the histogram each time
-                if st.dur.count() % 1024 == 0 { st.p50 = st.dur.quantile(0.5); }
+                if st.dur.count().is_multiple_of(1024) { st.p50 = st.dur.quantile(0.5); }
                 let p50 = st.p50;
                 let warm = st.dur.count() >= WARMUP;
                 let excess = dur.saturating_sub(p50);
@@ -116,13 +116,13 @@ fn main() {
                     // thread says nothing about it. Split the span into polled (running) and waiting.
                     let run = clk.delta_ns(t.running as u64).min(dur);
                     let wait = dur - run;
-                    st.dur.add(dur); st.own.add(run.saturating_sub(th.mark_cost_ns * t.polls as u64));
+                    st.dur.add(dur); st.own.add(run.saturating_sub(th.mark_cost_ns * t.polls() as u64));
                     st.wait += wait; st.run += run;
                     st.crossed += (t.start_tid != 0 && t.start_tid != th.tid) as u64;
                     if slow {
                         st.slow += 1;
                         let typical_wait = st.wait / st.dur.count().max(1);
-                        let ev = format!("ev=marks,polls={},run_ns={run},wait_ns={wait},typical_wait_ns={typical_wait}", t.polls);
+                        let ev = format!("ev=marks,polls={},run_ns={run},wait_ns={wait},typical_wait_ns={typical_wait}", t.polls());
                         let waited = wait.saturating_sub(typical_wait) * 2 >= excess;
                         // Barely waited: the thread was on this task for the whole span, so the kernel's view applies.
                         let (ev, cause, kns) = if fake { (ev, "off_cpu", 0) } else if waited { (ev, "waiting", 0) } else {
@@ -155,16 +155,22 @@ fn main() {
                 // hardware counters: what this piece usually looks like, learned from operations that were not slow
                 let hw = (t.flags & FLAG_HW != 0).then(|| {
                     let tsc = (t.end - t.start).max(1) as f64;
-                    let (cyc, ins, mis) = (t.hw[0] as f64, t.hw[1] as f64, t.hw[2] as f64);
-                    let view = account::Hw { misses: mis, typ_misses: st.typ[2], instr: ins, typ_instr: st.typ[1], cpt: cyc / tsc, typ_cpt: st.typ[0], known: st.hw_n >= 1000 };
+                    let (cyc, ins, mis, kcyc) = (t.hw[0] as f64, t.hw[1] as f64, t.hw[2] as f64, t.hw[3] as f64);
+                    let view = account::Hw { misses: mis, typ_misses: st.typ[2], instr: ins, typ_instr: st.typ[1], cpt: cyc / tsc, typ_cpt: st.typ[0],
+                        kcycles: kcyc, typ_kcycles: st.typ_k, cycles: cyc, typ_cycles: st.typ_c, known: st.hw_n >= 1000 };
                     st.hw_sum[0] += cyc; st.hw_sum[1] += ins; st.hw_sum[2] += mis;
-                    if !slow { let a = if st.hw_n < 1000 { 1.0 / (st.hw_n + 1) as f64 } else { 0.001 }; for (k, x) in [cyc / tsc, ins, mis].into_iter().enumerate() { st.typ[k] += a * (x - st.typ[k]); } st.hw_n += 1; }
+                    if !slow {
+                        let a = if st.hw_n < 1000 { 1.0 / (st.hw_n + 1) as f64 } else { 0.001 };
+                        for (k, x) in [cyc / tsc, ins, mis].into_iter().enumerate() { st.typ[k] += a * (x - st.typ[k]); }
+                        st.typ_k += a * (kcyc - st.typ_k); st.typ_c += a * (cyc - st.typ_c);
+                        st.hw_n += 1;
+                    }
                     view
                 });
                 // tell the parent what this child did
                 let k = &mut th.kids[d];
                 k.time += dur; k.kernel += b.kernel_ns;
-                if slow && k.slowest.map_or(true, |x| excess > x.1) { k.slowest = Some((t.piece, excess)); }
+                if slow && k.slowest.is_none_or(|x| excess > x.1) { k.slowest = Some((t.piece, excess)); }
                 if slow {
                     st.slow += 1;
                     let child = kids.slowest.map(|(p, x)| (names.get(&p).map_or("?", |s| s.as_str()).to_string(), x));

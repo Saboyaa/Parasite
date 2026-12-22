@@ -76,10 +76,10 @@ fn make_ring() -> Option<Ring> {
 }
 
 /// A piece in progress. Dropping it records the ticket.
-pub struct Piece { start: u64, start_tid: u32, id: u16, depth: u8, start_cpu: u16, hw: [u64; 3], has_hw: bool }
+pub struct Piece { start: u64, start_tid: u32, id: u16, depth: u8, start_cpu: u16, hw: [u64; 4], has_hw: bool }
 
 #[inline(always)]
-fn read_hw() -> Option<[u64; 3]> { HW.with(|h| h.as_ref().and_then(|c| c.read())) }
+fn read_hw() -> Option<[u64; 4]> { HW.with(|h| h.as_ref().and_then(|c| c.read())) }
 
 #[inline(always)]
 fn push(t: Ticket) {
@@ -90,19 +90,19 @@ fn push(t: Ticket) {
     });
 }
 
-fn delta32(a: [u64; 3], b: [u64; 3]) -> [u32; 3] { [0, 1, 2].map(|i| b[i].wrapping_sub(a[i]).min(u32::MAX as u64) as u32) }
+fn delta32(a: [u64; 4], b: [u64; 4]) -> [u32; 4] { [0, 1, 2, 3].map(|i| b[i].wrapping_sub(a[i]).min(u32::MAX as u64) as u32) }
 
 impl Piece {
     /// Raw TSC at the start of this piece (tests use it to write answer keys).
     pub fn start_tsc(&self) -> u64 { self.start }
     #[inline(always)]
     pub fn begin(id: u16) -> Piece {
-        if !cfg!(feature = "enabled") { return Piece { start: 0, start_tid: 0, id: 0, depth: 0, start_cpu: 0, hw: [0; 3], has_hw: false }; }
+        if !cfg!(feature = "enabled") { return Piece { start: 0, start_tid: 0, id: 0, depth: 0, start_cpu: 0, hw: [0; 4], has_hw: false }; }
         let depth = DEPTH.with(|d| { let v = d.get(); d.set(v.saturating_add(1)); v });
         let hw = read_hw();
         // rdtsc + rdpid when available (does not stall the pipeline); rdtscp otherwise
         let (start, cpu) = if HAS_RDPID.with(|h| *h) { clock::start_cpu() } else { clock::end() };
-        Piece { start, start_tid: TID.with(|t| *t), id, depth, start_cpu: cpu as u16, hw: hw.unwrap_or([0; 3]), has_hw: hw.is_some() }
+        Piece { start, start_tid: TID.with(|t| *t), id, depth, start_cpu: cpu as u16, hw: hw.unwrap_or([0; 4]), has_hw: hw.is_some() }
     }
 }
 
@@ -115,7 +115,7 @@ impl Drop for Piece {
         DEPTH.with(|d| d.set(self.depth));
         push(Ticket { start: self.start, end, start_tid: self.start_tid, piece: self.id, depth: self.depth,
             flags: if hw.is_some() { FLAG_HW } else { 0 }, start_cpu: self.start_cpu, end_cpu: cpu as u16, running: 0,
-            hw: hw.map_or([0; 3], |h| delta32(self.hw, h)), polls: 0 });
+            hw: hw.map_or([0; 4], |h| delta32(self.hw, h)) });
     }
 }
 
@@ -142,7 +142,7 @@ impl<F: Future> Future for Traced<F> {
         this.polls += 1;
         if r.is_ready() {
             push(Ticket { start: this.start, end: t1, start_tid: this.start_tid, piece: this.id, depth: 0, flags: FLAG_ASYNC,
-                start_cpu: this.start_cpu, end_cpu: cpu1 as u16, running: this.running.min(u32::MAX as u64) as u32, hw: [0; 3], polls: this.polls });
+                start_cpu: this.start_cpu, end_cpu: cpu1 as u16, running: this.running.min(u32::MAX as u64) as u32, hw: [this.polls, 0, 0, 0] });
         }
         r
     }
@@ -165,7 +165,7 @@ pub fn wait_attached(timeout: std::time::Duration) -> bool {
     register_thread();
     let t0 = std::time::Instant::now();
     loop {
-        if RING.with(|r| r.borrow().as_ref().map_or(false, |r| r.is_attached())) { return true; }
+        if RING.with(|r| r.borrow().as_ref().is_some_and(|r| r.is_attached())) { return true; }
         if t0.elapsed() > timeout { return false; }
         std::thread::sleep(std::time::Duration::from_micros(100));
     }

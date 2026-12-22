@@ -51,7 +51,7 @@ fn main() {
     pin_to_core(core);
     match sc {
         'a' | 'b' | 'c' | 'd' => plain(n, &mut key, sc),
-        'i' => plain(n, &mut key, 'd'),
+        'i' | 'n' => plain(n, &mut key, 'd'),
         'e' => {
             let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'd') });
             plain(n, &mut std::io::sink(), 'd');
