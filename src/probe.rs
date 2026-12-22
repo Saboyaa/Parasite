@@ -42,6 +42,7 @@ thread_local! {
     static DEPTH: Cell<u8> = const { Cell::new(0) };
     // SAFETY: gettid has no preconditions; cached because it is a syscall
     static TID: u32 = unsafe { gettid() };
+    static HAS_RDPID: bool = clock::has_rdpid();
 }
 
 #[cold]
@@ -49,14 +50,17 @@ fn make_ring() -> Option<Ring> {
     let tid = TID.with(|t| *t);
     let d = dir(std::process::id());
     std::fs::create_dir_all(&d).ok()?;
-    // Measure this core's mark pair cost BEFORE the ring file exists, so a parasite never reads it unset:
+    // Measure this core's mark offset BEFORE the ring file exists, so a parasite never reads it unset:
     // spin 20 ms first so the core is at full speed, then take the median of 9 batches of 1,000.
     let w = std::time::Instant::now();
     while w.elapsed() < std::time::Duration::from_millis(20) { std::hint::spin_loop(); }
+    // What a mark adds to every measured duration is the span of an EMPTY piece (begin's read to drop's read),
+    // not the throughput cost of a pair in a loop: the CPU overlaps them. Median of 9 batches of 1,000.
     let mut v: Vec<u64> = (0..9).map(|_| {
-        let a = clock::start();
-        for _ in 0..1000 { std::hint::black_box((clock::start(), clock::end())); }
-        (clock::end().0 - a) / 1000
+        let rdpid = clock::has_rdpid();
+        let mut b: Vec<u64> = (0..1000).map(|_| { let (s, _) = if rdpid { clock::start_cpu() } else { clock::end() }; let (e, _) = clock::end(); e - s }).collect();
+        b.sort();
+        b[500]
     }).collect();
     v.sort();
     // build under a temporary name and rename, so the file appears complete
@@ -76,8 +80,10 @@ impl Piece {
     pub fn start_tsc(&self) -> u64 { self.start }
     #[inline(always)]
     pub fn begin(id: u16) -> Piece {
+        if !cfg!(feature = "enabled") { return Piece { start: 0, start_tid: 0, id: 0, depth: 0, start_cpu: 0 }; }
         let depth = DEPTH.with(|d| { let v = d.get(); d.set(v.saturating_add(1)); v });
-        let (start, cpu) = clock::end(); // rdtscp: also tells which CPU we started on
+        // rdtsc + rdpid when available (does not stall the pipeline); rdtscp otherwise
+        let (start, cpu) = if HAS_RDPID.with(|h| *h) { clock::start_cpu() } else { clock::end() };
         Piece { start, start_tid: TID.with(|t| *t), id, depth, start_cpu: cpu as u16 }
     }
 }
@@ -85,6 +91,7 @@ impl Piece {
 impl Drop for Piece {
     #[inline(always)]
     fn drop(&mut self) {
+        if !cfg!(feature = "enabled") { return; }
         let (end, cpu) = clock::end();
         DEPTH.with(|d| d.set(self.depth));
         let t = Ticket { start: self.start, end, start_tid: self.start_tid, piece: self.id, depth: self.depth, _pad: 0,
@@ -114,13 +121,20 @@ pub fn wait_attached(timeout: std::time::Duration) -> bool {
 /// Removes this process's directory. Call at exit (rings stay mapped until then).
 pub fn cleanup() { let _ = std::fs::remove_dir_all(dir(std::process::id())); }
 
+/// Id for a piece name, registering it on first use. Compiled out without the `enabled` feature.
+#[inline(always)]
+pub fn id_for(slot: &AtomicU32, name: &str) -> u16 {
+    if !cfg!(feature = "enabled") { return 0; }
+    let id = slot.load(Relaxed) as u16;
+    if id != 0 { id } else { register(slot, name) }
+}
+
 /// Marks a piece of work until the end of the enclosing scope: `let _p = parasite::piece!("name");`
+/// Build with `default-features = false` and every mark compiles to nothing.
 #[macro_export]
 macro_rules! piece {
     ($name:literal) => {{
         static ID: ::std::sync::atomic::AtomicU32 = ::std::sync::atomic::AtomicU32::new(0);
-        let mut id = ID.load(::std::sync::atomic::Ordering::Relaxed) as u16;
-        if id == 0 { id = $crate::probe::register(&ID, $name); }
-        $crate::probe::Piece::begin(id)
+        $crate::probe::Piece::begin($crate::probe::id_for(&ID, $name))
     }};
 }

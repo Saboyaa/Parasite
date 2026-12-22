@@ -85,15 +85,30 @@ fn main() {
             attach_or_die();
             let c = clock::Clock::open().unwrap();
             let rounds = 80; // about 100 ns on a P-core
-            let mut external = vec![];
+            let m = n / 10;
+            let (mut thr_plain, mut thr_marked) = (vec![], vec![]);
+            let mut iso: Vec<u64> = Vec::with_capacity(m as usize);
+            let offset = { let (s0, _) = clock::end(); let (e0, _) = clock::end(); e0 - s0 };
             for r in 0..5 {
+                // throughput without and with marks: what the marks cost the program
                 let a = clock::start();
-                for i in 0..n / 10 { std::hint::black_box(spin_work(rounds, i)); }
-                external.push(c.delta_ns(clock::end().0 - a) as f64 / (n / 10) as f64);
-                for i in 0..n / 10 { let _p = piece!("op"); std::hint::black_box(spin_work(rounds, i + r)); }
+                for i in 0..m { std::hint::black_box(spin_work(rounds, i)); }
+                thr_plain.push(c.delta_ns(clock::end().0 - a) as f64 / m as f64);
+                let a = clock::start();
+                for i in 0..m { let _p = piece!("warm"); std::hint::black_box(spin_work(rounds, i + r)); }
+                thr_marked.push(c.delta_ns(clock::end().0 - a) as f64 / m as f64);
+                // accuracy: alternate, op by op, a marked operation and one bracketed by bare reads,
+                // so both see the same core speed
+                for i in 0..m {
+                    if i % 2 == 0 { let _p = piece!("op"); std::hint::black_box(spin_work(rounds, i)); }
+                    else { let (s, _) = clock::end(); std::hint::black_box(spin_work(rounds, i)); let (e, _) = clock::end(); iso.push((e - s).saturating_sub(offset)); }
+                }
             }
-            external.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            writeln!(key, "external_ns {:.1} {:.1} {:.1}", external[2], external[0], external[4]).unwrap();
+            iso.sort();
+            for x in [&mut thr_plain, &mut thr_marked] { x.sort_by(|a, b| a.partial_cmp(b).unwrap()); }
+            writeln!(key, "isolated_ns {:.1} {:.1} {:.1}", c.delta_ns(iso[iso.len() / 2]) as f64, c.delta_ns(iso[iso.len() / 100]) as f64, c.delta_ns(iso[iso.len() * 99 / 100]) as f64).unwrap();
+            writeln!(key, "throughput_plain_ns {:.1} {:.1} {:.1}", thr_plain[2], thr_plain[0], thr_plain[4]).unwrap();
+            writeln!(key, "throughput_marked_ns {:.1} {:.1} {:.1}", thr_marked[2], thr_marked[0], thr_marked[4]).unwrap();
         }
         _ => panic!("unknown scenario"),
     }

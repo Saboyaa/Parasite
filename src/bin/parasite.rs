@@ -28,6 +28,7 @@ fn arg<'a>(v: &'a [String], k: &str) -> Option<&'a str> { v.iter().position(|x| 
 
 fn main() {
     let v: Vec<String> = std::env::args().collect();
+    if v.get(1).map(String::as_str) == Some("report") { report(v.get(2).map_or("parasite-report.txt", |s| s.as_str())); return; }
     if v.get(1).map(String::as_str) != Some("record") { eprintln!("usage: parasite record --pid <pid> --cores 2,3 [--core 9] [--for 10 | --until-exit] [--out report.txt]"); std::process::exit(2); }
     let pid: u32 = arg(&v, "--pid").expect("--pid").parse().unwrap();
     let cores: Vec<u32> = arg(&v, "--cores").expect("--cores").split(',').map(|c| c.parse().unwrap()).collect();
@@ -140,7 +141,8 @@ fn main() {
         }
         if finishing && threads.iter().all(|t| t.pending.is_empty()) && queues.iter().all(|q| q.is_empty()) && work == 0 { break; }
         if exited_at.is_none() && for_s.is_none() && !until_exit && t0.elapsed() > Duration::from_secs(3600) { break; }
-        if work == 0 { std::hint::spin_loop(); }
+        // Poll every ~50 us instead of spinning on the rings: each read of a producer's index steals its cache line.
+        if work == 0 { let w = Instant::now(); while w.elapsed() < Duration::from_micros(50) { std::hint::spin_loop(); } }
     }
     for t in &threads { t.ring.detach(); }
     // report
@@ -160,4 +162,27 @@ fn main() {
     }
     writeln!(f, "## slow: start_tsc end_tsc tid piece cpu dur_ns kernel_ns evidence cause").unwrap();
     for l in &slow_lines { writeln!(f, "{l}").unwrap(); }
+}
+
+/// `parasite report <file>`: the pieces table, aligned, then the slow operations grouped by cause.
+fn report(path: &str) {
+    let txt = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("{path}: {e}"); std::process::exit(2) });
+    for l in txt.lines().take_while(|l| l.starts_with("# ")) { println!("{l}"); }
+    let rows: Vec<Vec<&str>> = txt.lines().skip_while(|l| !l.starts_with("## pieces")).skip(1).take_while(|l| !l.starts_with("##")).map(|l| l.split(' ').collect()).collect();
+    println!("\n{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6}",
+        "piece", "cpu", "n", "p50", "p99", "p99.9", "max", "own p50", "own p99", "kernel%", "faults", "migr", "slow");
+    for c in &rows {
+        println!("{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>6}% {:>7} {:>6} {:>6}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[13], c[14], c[16]);
+    }
+    println!("(times in ns; own = minus kernel time, children and mark offset)");
+    let slow: Vec<Vec<&str>> = txt.lines().skip_while(|l| !l.starts_with("## slow")).skip(1).map(|l| l.split(' ').collect()).collect();
+    let mut by: BTreeMap<(&str, &str), (u64, u64, Vec<String>)> = BTreeMap::new();
+    for c in &slow {
+        let e = by.entry((c[3], c[c.len() - 1])).or_default();
+        e.0 += 1; e.1 += c[5].parse::<u64>().unwrap_or(0);
+        let who = c[c.len() - 2].split(',').find(|x| x.starts_with("next=") || x.starts_with("name=") || x.starts_with("child=") || x.starts_with("from=")).unwrap_or("");
+        if !who.is_empty() && !e.2.iter().any(|w| w == who) && e.2.len() < 4 { e.2.push(who.to_string()); }
+    }
+    println!("\nslow operations by cause:\n{:<20} {:<12} {:>8} {:>12}  examples", "piece", "cause", "count", "total ns");
+    for ((p, c), (n, t, w)) in &by { println!("{p:<20} {c:<12} {n:>8} {t:>12}  {}", w.join(" ")); }
 }

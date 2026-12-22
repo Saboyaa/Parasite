@@ -132,12 +132,15 @@ fn main() {
                 row(sc, "migration: from 2 to 3", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0);
             }
             "j" => {
-                let ext: Vec<f64> = std::fs::read_to_string(&keyf).unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect();
+                let txt = std::fs::read_to_string(&keyf).unwrap();
+                let get = |k: &str| -> Vec<f64> { txt.lines().find(|l| l.starts_with(k)).unwrap().split(' ').skip(1).map(|x| x.parse().unwrap()).collect() };
+                let (iso, plain, marked) = (get("isolated_ns"), get("throughput_plain_ns"), get("throughput_marked_ns"));
                 let own_p50 = pieces(&rep).get(&("op".to_string(), VICTIM_CORE)).map_or(f64::NAN, |c| c[5]);
-                let err = (own_p50 - ext[0]).abs() / ext[0];
-                println!("    external {:.1} ns (range {:.1}-{:.1}), parasite own p50 {own_p50:.0} ns, mark cost {} ns", ext[0], ext[1], ext[2],
+                let err = (own_p50 - iso[0]).abs() / iso[0];
+                println!("    one operation alone: {:.1} ns (p1 {:.1}, p99 {:.1}); parasite own p50 {own_p50:.0} ns; mark offset {} ns", iso[0], iso[1], iso[2],
                     rep.lines().find(|l| l.starts_with("# thread")).and_then(|l| l.split(' ').last()).unwrap_or("?"));
-                row(sc, "cost: own p50 within 15% of external", 1, 1.0 - err, f64::NAN, lost, err <= 0.15 && lost == 0);
+                println!("    cost to the program: {:.1} ns per op without marks, {:.1} with (+{:.1} ns per piece)", plain[0], marked[0], marked[0] - plain[0]);
+                row(sc, "accuracy: own p50 within 5% of alone", 1, 1.0 - err, f64::NAN, lost, err <= 0.05 && lost == 0);
             }
             _ => panic!("unknown scenario {sc}"),
         }

@@ -27,6 +27,21 @@ pub fn end() -> (u64, u32) {
     (t, aux & 0xfff)
 }
 
+/// Start mark with the CPU number: rdtsc (does not wait for earlier instructions) plus rdpid (reads
+/// TSC_AUX without serializing). Cheaper than rdtscp on the program's throughput. Needs the rdpid flag.
+#[inline(always)]
+pub fn start_cpu() -> (u64, u32) {
+    let cpu: u64;
+    // SAFETY: rdpid only writes the named register; callers check the rdpid CPU flag via `has_rdpid`
+    unsafe { std::arch::asm!("rdpid {}", out(reg) cpu, options(nomem, nostack, preserves_flags)) };
+    (start(), (cpu & 0xfff) as u32)
+}
+
+/// Whether this CPU has rdpid (CPUID leaf 7, ECX bit 22).
+pub fn has_rdpid() -> bool {
+    std::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 22) != 0
+}
+
 /// Fenced variants, for comparison in `clockcheck`.
 #[inline(always)]
 pub fn start_fenced() -> u64 { unsafe { _mm_lfence(); let t = _rdtsc(); _mm_lfence(); t } }

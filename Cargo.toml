@@ -5,5 +5,10 @@ edition = "2021"
 description = "Takes one CPU core for a few seconds, watches another core, and says why each slow operation was slow."
 license = "MIT"
 
+[features]
+# Marks are recorded. Build with default-features = false to compile every mark out.
+default = ["enabled"]
+enabled = []
+
 [profile.release]
 debug = true
