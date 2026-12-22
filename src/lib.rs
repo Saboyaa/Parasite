@@ -1,6 +1,8 @@
 //! Shared pieces: clock, core pinning, the shared ring and the histogram.
 pub mod clock;
 pub mod kernel;
+pub mod probe;
+pub mod account;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 #[repr(C)]
@@ -34,10 +36,21 @@ pub fn spin_work(rounds: u64, seed: u64) -> u64 {
     std::hint::black_box(x)
 }
 
-/// One ticket: which piece of work, when it started, when it ended.
+/// One finished piece of work, as the instrumented thread records it. Times are raw TSC.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Ticket { pub id: u32, pub _pad: u32, pub start: u64, pub end: u64 }
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Ticket {
+    pub start: u64,
+    pub end: u64,
+    /// Thread that started the piece (differs from the ring's thread when a task moved).
+    pub start_tid: u32,
+    pub piece: u16,
+    pub depth: u8,
+    pub _pad: u8,
+    pub start_cpu: u16,
+    pub end_cpu: u16,
+    pub _pad2: u32,
+}
 
 #[repr(C, align(64))]
 struct CacheLine<T>(T);
@@ -46,9 +59,12 @@ struct CacheLine<T>(T);
 #[repr(C)]
 struct Header {
     cap: u64,
-    ready: AtomicU32,
-    done: AtomicU32,
-    pid: AtomicU32,
+    /// Set by the parasite while it is attached; the producer drops nothing and writes nothing otherwise.
+    attached: AtomicU32,
+    /// Thread id of the producer.
+    tid: AtomicU32,
+    /// Measured cost of one start+end mark pair, in TSC cycles.
+    mark_cost: AtomicU64,
     written: CacheLine<AtomicU64>,
     read: CacheLine<AtomicU64>,
     dropped: CacheLine<AtomicU64>,
@@ -56,44 +72,57 @@ struct Header {
 
 /// Single-producer single-consumer ring in /dev/shm. When full it drops and counts; it never waits.
 pub struct Ring { hdr: *const Header, slots: *mut Ticket, local_read: u64 }
-// SAFETY: one process only produces and the other only consumes; ordering comes from the atomics
+// SAFETY: one thread only produces and one process only consumes; ordering comes from the atomics
 unsafe impl Send for Ring {}
 
 impl Ring {
-    fn map(path: &str, create: bool, cap: u64) -> Ring {
+    fn map(path: &str, create: bool, cap: u64) -> std::io::Result<Ring> {
         use std::os::fd::AsRawFd;
         let size = std::mem::size_of::<Header>() as u64 + cap * std::mem::size_of::<Ticket>() as u64;
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(create).open(path).unwrap();
-        if create { f.set_len(size).unwrap(); }
-        let size = f.metadata().unwrap().len() as usize;
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(create).open(path)?;
+        if create { f.set_len(size)?; }
+        let size = f.metadata()?.len() as usize;
+        if size < std::mem::size_of::<Header>() { return Err(std::io::Error::other("ring file too small")); }
         // SAFETY: file opened read-write, mapped with its own size
         let p = unsafe { mmap(std::ptr::null_mut(), size, 3, 1, f.as_raw_fd(), 0) };
-        assert!(p as isize != -1, "mmap failed");
+        if p as isize == -1 { return Err(std::io::Error::last_os_error()); }
         let hdr = p as *const Header;
         // SAFETY: the region starts with the header and the slots follow it
         unsafe {
             if create { std::ptr::addr_of!((*hdr).cap).cast_mut().write(cap) }
-            Ring { hdr, slots: p.add(std::mem::size_of::<Header>()) as *mut Ticket, local_read: 0 }
+            Ok(Ring { hdr, slots: p.add(std::mem::size_of::<Header>()) as *mut Ticket, local_read: 0 })
         }
     }
-    pub fn create(path: &str, cap: u64) -> Ring { Ring::map(path, true, cap) }
-    pub fn open(path: &str) -> Ring { Ring::map(path, false, 0) }
+    pub fn create(path: &str, cap: u64) -> std::io::Result<Ring> { Ring::map(path, true, cap) }
+    pub fn open(path: &str) -> std::io::Result<Ring> { Ring::map(path, false, 0) }
     // SAFETY: the header is valid while the mapping exists, and it is never unmapped
     fn h(&self) -> &Header { unsafe { &*self.hdr } }
 
-    /// Producer side. Only the victim calls this.
+    /// Producer side. Only the owning thread calls this.
     #[inline(always)]
     pub fn push(&self, t: Ticket) {
         let h = self.h();
+        if h.attached.load(Relaxed) == 0 { return; }
         let w = h.written.0.load(Relaxed);
         if w - h.read.0.load(Acquire) >= h.cap { h.dropped.0.fetch_add(1, Relaxed); return; }
         // SAFETY: slot w % cap is free: the consumer has read everything before it
         unsafe { self.slots.add((w % h.cap) as usize).write(t) };
         h.written.0.store(w + 1, Release);
     }
-    /// Consumer side. Only the parasite calls this. Returns how many tickets it read.
+    /// Consumer: start reading from now on, and tell the producer to write.
+    pub fn attach(&mut self) {
+        // SAFETY: as in h(); a local reference so local_read can be assigned
+        let h = unsafe { &*self.hdr };
+        let w = h.written.0.load(Acquire);
+        h.read.0.store(w, Release);
+        self.local_read = w;
+        h.attached.store(1, Release);
+    }
+    pub fn detach(&self) { self.h().attached.store(0, Release) }
+    pub fn is_attached(&self) -> bool { self.h().attached.load(Acquire) == 1 }
+    /// Consumer side. Returns how many tickets it read.
     pub fn drain(&mut self, mut f: impl FnMut(Ticket)) -> u64 {
-        // SAFETY: as in h(); copied to a local so `f` may borrow self's owner mutably
+        // SAFETY: as in h(); copied to a local so `f` may borrow freely
         let h = unsafe { &*self.hdr };
         let (cap, slots, mut r) = (h.cap, self.slots, self.local_read);
         let w = h.written.0.load(Acquire);
@@ -107,30 +136,30 @@ impl Ring {
         self.local_read = w;
         n
     }
-    pub fn mark_ready(&self) { self.h().ready.store(1, Release) }
-    pub fn publish_pid(&self) { self.h().pid.store(std::process::id(), Release) }
-    pub fn pid(&self) -> u32 { self.h().pid.load(Acquire) }
-    pub fn is_ready(&self) -> bool { self.h().ready.load(Acquire) == 1 }
-    pub fn mark_done(&self) { self.h().done.store(1, Release) }
-    pub fn is_done(&self) -> bool { self.h().done.load(Acquire) == 1 }
+    pub fn set_tid(&self, tid: u32) { self.h().tid.store(tid, Release) }
+    pub fn tid(&self) -> u32 { self.h().tid.load(Acquire) }
+    pub fn set_mark_cost(&self, c: u64) { self.h().mark_cost.store(c, Release) }
+    pub fn mark_cost(&self) -> u64 { self.h().mark_cost.load(Acquire) }
     pub fn dropped(&self) -> u64 { self.h().dropped.0.load(Relaxed) }
 }
 
-/// Fixed-size histogram: power-of-two ranges, each split in 16 buckets (about 6% resolution).
-pub struct Histogram { c: Vec<u64>, n: u64 }
+/// Fixed-size histogram: power-of-two ranges, each split in 64 buckets (about 1.6% resolution).
+pub struct Histogram { c: Vec<u64>, n: u64, sum: u128, max: u64 }
 impl Histogram {
-    pub fn new() -> Histogram { Histogram { c: vec![0; 64 * 16], n: 0 } }
+    pub fn new() -> Histogram { Histogram { c: vec![0; 64 * 64], n: 0, sum: 0, max: 0 } }
     fn bucket(v: u64) -> usize {
-        if v < 16 { return v as usize; }
+        if v < 64 { return v as usize; }
         let e = 63 - v.leading_zeros() as usize;
-        e * 16 + ((v >> (e - 4)) & 15) as usize
+        e * 64 + ((v >> (e - 6)) & 63) as usize
     }
     fn value(i: usize) -> u64 {
-        if i < 16 { return i as u64; }
-        let (e, s) = (i / 16, i % 16);
-        (16 + s as u64) << (e - 4)
+        if i < 64 { return i as u64; }
+        let (e, s) = (i / 64, i % 64);
+        (64 + s as u64) << (e - 6)
     }
-    pub fn add(&mut self, v: u64) { self.c[Histogram::bucket(v)] += 1; self.n += 1; }
+    pub fn add(&mut self, v: u64) { self.c[Histogram::bucket(v)] += 1; self.n += 1; self.sum += v as u128; self.max = self.max.max(v); }
+    pub fn mean(&self) -> f64 { self.sum as f64 / self.n.max(1) as f64 }
+    pub fn max(&self) -> u64 { self.max }
     pub fn count(&self) -> u64 { self.n }
     pub fn quantile(&self, q: f64) -> u64 {
         let target = ((self.n as f64 * q) as u64).max(1);
@@ -141,5 +170,3 @@ impl Histogram {
 }
 impl Default for Histogram { fn default() -> Self { Self::new() } }
 
-/// Names of the instrumented pieces of work. v0.2 has one.
-pub const PIECES: [&str; 1] = ["operation"];

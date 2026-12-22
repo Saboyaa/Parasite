@@ -1,0 +1,214 @@
+//! Matching tickets with kernel activity: pure logic, no I/O, unit-tested.
+use crate::kernel::Event;
+use std::collections::VecDeque;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Thread ids and core numbers are small integers: a multiply is a good enough hash and far cheaper than SipHash.
+#[derive(Default)]
+pub struct IntHasher(u64);
+impl Hasher for IntHasher {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for x in b { self.0 = (self.0 ^ *x as u64).wrapping_mul(0x100000001b3) } }
+    fn write_u32(&mut self, i: u32) { self.0 = (i as u64).wrapping_mul(0x9E3779B97F4A7C15) }
+}
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IntHasher>>;
+
+/// Longest hard-IRQ/softirq handler we expect; used to bound searches.
+const MAX_HANDLER_NS: u64 = 5_000_000;
+
+/// One stretch off the CPU: left at `out` on core `from`, came back at `back` on core `to`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Off { pub out: u64, pub back: u64, pub who: String, pub from: u32, pub to: u32 }
+
+#[derive(Default)]
+pub struct Kernel {
+    /// per core: finished handler intervals, sorted by start
+    handlers: HashMap<u32, VecDeque<(u64, u64, String)>>,
+    /// per core: handlers entered and not yet exited
+    open_handlers: HashMap<u32, Vec<(u64, String)>>,
+    /// per thread: off-CPU intervals, and the open one
+    off: HashMap<u32, VecDeque<Off>>,
+    open_off: HashMap<u32, (u64, String, u32)>,
+    /// per thread: page fault times, sorted
+    faults: HashMap<u32, VecDeque<u64>>,
+}
+
+/// What the kernel did during one operation. Durations in ns.
+#[derive(Default, Debug, PartialEq)]
+pub struct Breakdown {
+    pub off_cpu: Vec<Off>,
+    pub handlers: Vec<(u64, u64, String)>,
+    pub faults: Vec<u64>,
+    /// union of off-CPU and handler time inside the operation
+    pub kernel_ns: u64,
+}
+
+impl Breakdown {
+    pub fn off_ns(&self) -> u64 { self.off_cpu.iter().map(|x| x.back - x.out).sum() }
+    /// First change of core seen by the scheduler during the operation.
+    pub fn migration(&self) -> Option<(u32, u32)> { self.off_cpu.iter().find(|o| o.from != o.to).map(|o| (o.from, o.to)) }
+    pub fn softirq_ns(&self) -> u64 { self.handlers.iter().filter(|h| h.2.starts_with("softirq:")).map(|x| x.1 - x.0).sum() }
+    pub fn irq_ns(&self) -> u64 { self.handlers.iter().filter(|h| !h.2.starts_with("softirq:")).map(|x| x.1 - x.0).sum() }
+}
+
+impl Kernel {
+    pub fn event(&mut self, core: u32, t: u64, e: Event) {
+        match e {
+            Event::Switch { prev, next, next_comm } => {
+                if prev != 0 { self.open_off.insert(prev, (t, next_comm, core)); }
+                if let Some((out, who, from)) = self.open_off.remove(&next) { self.off.entry(next).or_default().push_back(Off { out, back: t, who, from, to: core }); }
+            }
+            Event::PageFault { tid } => self.faults.entry(tid).or_default().push_back(t),
+            Event::Enter(n) => self.open_handlers.entry(core).or_default().push((t, n)),
+            Event::Exit => {
+                if let Some((s, n)) = self.open_handlers.entry(core).or_default().pop() {
+                    let q = self.handlers.entry(core).or_default();
+                    let i = q.partition_point(|h| h.0 <= s);
+                    q.insert(i, (s, t, n));
+                }
+            }
+        }
+    }
+
+    /// Everything the kernel did to thread `tid` on `cpus` during [s, e].
+    pub fn explain(&self, tid: u32, cpus: &[u32], s: u64, e: u64) -> Breakdown {
+        let clip = |a: u64, b: u64| (a.max(s), b.min(e));
+        let mut b = Breakdown::default();
+        if let Some(q) = self.off.get(&tid) {
+            for o in q.iter().filter(|x| x.out < e && x.back > s) { let (a, z) = clip(o.out, o.back); b.off_cpu.push(Off { out: a, back: z, ..o.clone() }); }
+        }
+        for c in cpus {
+            if let Some(q) = self.handlers.get(c) {
+                let lo = q.partition_point(|h| h.0 < s.saturating_sub(MAX_HANDLER_NS));
+                for (hs, he, n) in q.range(lo..).take_while(|h| h.0 < e).filter(|h| h.1 > s) {
+                    let (a, z) = clip(*hs, *he);
+                    // a handler that ran while this thread was off-CPU belongs to someone else
+                    if !b.off_cpu.iter().any(|o| o.out <= a && z <= o.back) { b.handlers.push((a, z, n.clone())); }
+                }
+            }
+        }
+        if let Some(q) = self.faults.get(&tid) {
+            let lo = q.partition_point(|t| *t < s);
+            b.faults = q.range(lo..).take_while(|t| **t <= e).copied().collect();
+        }
+        let mut iv: Vec<(u64, u64)> = b.off_cpu.iter().map(|x| (x.out, x.back)).chain(b.handlers.iter().map(|x| (x.0, x.1))).collect();
+        iv.sort();
+        let (mut cur, mut tot) = (None::<(u64, u64)>, 0);
+        for (a, z) in iv {
+            cur = match cur { Some((ca, cz)) if a <= cz => Some((ca, cz.max(z))), Some((ca, cz)) => { tot += cz - ca; Some((a, z)) } None => Some((a, z)) };
+        }
+        if let Some((ca, cz)) = cur { tot += cz - ca; }
+        b.kernel_ns = tot;
+        b
+    }
+
+    /// Forgets everything that ended before `t`.
+    pub fn prune(&mut self, t: u64) {
+        for q in self.handlers.values_mut() { while q.front().map_or(false, |h| h.1 < t && h.0 + MAX_HANDLER_NS < t) { q.pop_front(); } }
+        for q in self.off.values_mut() { while q.front().map_or(false, |x| x.back < t) { q.pop_front(); } }
+        for q in self.faults.values_mut() { while q.front().map_or(false, |x| *x < t) { q.pop_front(); } }
+        self.off.retain(|_, q| !q.is_empty());
+        self.faults.retain(|_, q| !q.is_empty());
+    }
+}
+
+/// The verdict for one slow operation: (evidence, cause). Every accusation names its event.
+/// `excess` is how much longer than normal it took; `child` is the slowest child's (name, excess).
+pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: Option<(&str, u64)>) -> (String, &'static str) {
+    if let Some((n, cx)) = child { if cx * 2 >= excess { return (format!("child={n},excess={cx}"), "child"); } }
+    // a change of CPU is a fact (rdtscp says so), and it explains the off-CPU time that comes with it
+    if let Some((a, z)) = migrated.or(b.migration()) {
+        let src = if b.migration().is_some() { "sched_switch" } else { "rdtscp" };
+        return (format!("ev={src},from={a},to={z},off_ns={}", b.off_ns()), "migrated");
+    }
+    if b.kernel_ns * 2 >= excess {
+        let (off, irq, soft) = (b.off_ns(), b.irq_ns(), b.softirq_ns());
+        if off >= irq && off >= soft {
+            let w = b.off_cpu.iter().max_by_key(|x| x.back - x.out).unwrap();
+            return (format!("ev={},next={},ns={off}", w.out, w.who), "off_cpu");
+        }
+        let soft_side = soft > irq;
+        let h = b.handlers.iter().filter(|h| h.2.starts_with("softirq:") == soft_side).max_by_key(|x| x.1 - x.0).unwrap();
+        return (format!("ev={},name={},ns={}", h.0, h.2, if soft_side { soft } else { irq }), if soft_side { "softirq" } else { "interrupt" });
+    }
+    if let Some(t) = b.faults.first() { return (format!("ev={t},count={}", b.faults.len()), "page_fault"); }
+    ("-".into(), "unexplained")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sw(p: u32, n: u32, c: &str) -> Event { Event::Switch { prev: p, next: n, next_comm: c.into() } }
+
+    #[test]
+    fn off_cpu_interval_and_owner() {
+        let mut k = Kernel::default();
+        k.event(2, 100, sw(7, 9, "thief"));
+        k.event(2, 500, sw(9, 7, "victim"));
+        let b = k.explain(7, &[2], 50, 600);
+        assert_eq!(b.off_cpu, vec![Off { out: 100, back: 500, who: "thief".into(), from: 2, to: 2 }]);
+        assert_eq!(b.kernel_ns, 400);
+        assert_eq!(k.explain(9, &[2], 50, 600).off_cpu, vec![]); // the thief was never switched out and back in
+    }
+
+    #[test]
+    fn handlers_union_and_ownership() {
+        let mut k = Kernel::default();
+        k.event(2, 10, Event::Enter("timer".into()));
+        k.event(2, 20, Event::Enter("irq:nic".into())); // nested
+        k.event(2, 25, Event::Exit);
+        k.event(2, 30, Event::Exit);
+        k.event(2, 40, Event::Enter("softirq:NET_RX".into()));
+        k.event(2, 70, Event::Exit);
+        let b = k.explain(7, &[2], 0, 100);
+        assert_eq!(b.handlers.len(), 3);
+        assert_eq!(b.kernel_ns, 20 + 30); // nested irq counted once
+        assert_eq!(b.softirq_ns(), 30);
+        assert_eq!(k.explain(7, &[3], 0, 100).kernel_ns, 0); // other core
+        // clipped to the operation
+        assert_eq!(k.explain(7, &[2], 50, 60).kernel_ns, 10);
+    }
+
+    #[test]
+    fn handler_while_off_cpu_is_not_ours() {
+        let mut k = Kernel::default();
+        k.event(2, 100, sw(7, 9, "thief"));
+        k.event(2, 200, Event::Enter("timer".into()));
+        k.event(2, 210, Event::Exit);
+        k.event(2, 500, sw(9, 7, "victim"));
+        let b = k.explain(7, &[2], 0, 600);
+        assert!(b.handlers.is_empty());
+        assert_eq!(b.kernel_ns, 400);
+    }
+
+    #[test]
+    fn verdicts() {
+        let mut k = Kernel::default();
+        k.event(2, 100, sw(7, 9, "thief"));
+        k.event(2, 500, sw(9, 7, "victim"));
+        k.event(2, 700, Event::Enter("softirq:NET_RX".into()));
+        k.event(2, 900, Event::Exit);
+        k.event(2, 950, Event::PageFault { tid: 7 });
+        assert_eq!(verdict(&k.explain(7, &[2], 0, 600), 400, None, None).1, "off_cpu");
+        assert_eq!(verdict(&k.explain(7, &[2], 600, 1000), 300, None, None).1, "softirq");
+        assert_eq!(verdict(&k.explain(7, &[2], 940, 1000), 5000, None, None).1, "page_fault");
+        assert_eq!(verdict(&k.explain(7, &[2], 2000, 3000), 900, Some((2, 3)), None), ("ev=rdtscp,from=2,to=3,off_ns=0".into(), "migrated"));
+        // moved to core 3 and back inside one operation: only the scheduler saw it
+        k.event(2, 4000, sw(7, 0, "swapper"));
+        k.event(3, 4100, sw(0, 7, "x"));
+        assert_eq!(verdict(&k.explain(7, &[2], 3900, 4500), 500, None, None), ("ev=sched_switch,from=2,to=3,off_ns=100".into(), "migrated"));
+        assert_eq!(verdict(&k.explain(7, &[2], 2000, 3000), 900, None, None).1, "unexplained");
+        assert_eq!(verdict(&k.explain(7, &[2], 0, 600), 400, None, Some(("inner", 300))).1, "child");
+    }
+
+    #[test]
+    fn prune_keeps_recent() {
+        let mut k = Kernel::default();
+        k.event(2, 100, sw(7, 9, "x"));
+        k.event(2, 200, sw(9, 7, "y"));
+        k.prune(150);
+        assert_eq!(k.explain(7, &[2], 0, 300).kernel_ns, 100);
+        k.prune(250);
+        assert_eq!(k.explain(7, &[2], 0, 300).kernel_ns, 0);
+    }
+}

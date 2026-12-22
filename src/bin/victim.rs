@@ -1,42 +1,104 @@
-//! victim <a|b|c|d> <operations> <core> <ring> <answer-key>
-//! Repeats a short marked operation, sabotages one in 1,000 (b, c) and writes down which.
-use parasite::{now, pin_to_core, spin_work, Ring, Ticket};
-use std::io::Write;
+//! victim <scenario> <operations> <core> <answer-key>
+//! A synthetic instrumented program. Plants one kind of defect and writes down exactly where.
+//! a, d: plain loop (A gets a thief from `verify`)   b: page fault in 1 of 1,000
+//! c: 50x more own work in 1 of 1,000                e: two threads, on <core> and <core>+1
+//! g: outer { inner }, page fault inside inner       h: moves to <core>+1 and back mid-operation
+//! j: mark cost: same loop timed with and without marks
+use parasite::{clock, pin_to_core, piece, probe, spin_work};
+use std::{io::Write, time::Duration};
 extern "C" {
     fn mmap(a: *mut u8, n: usize, p: i32, f: i32, d: i32, o: i64) -> *mut u8;
     fn madvise(a: *mut u8, n: usize, c: i32) -> i32;
 }
 const PAGE: usize = 4096;
 const PAGES: usize = 16;
+
+struct Mem(*mut u8);
+// SAFETY: the mapping is private to one thread at a time in every scenario
+unsafe impl Send for Mem {}
+impl Mem {
+    fn new() -> Mem {
+        // SAFETY: fresh anonymous mapping, used only through this struct
+        let m = unsafe { mmap(std::ptr::null_mut(), PAGES * PAGE, 3, 0x22, -1, 0) };
+        assert!(m as isize != -1);
+        let m = Mem(m); m.touch(); m
+    }
+    // SAFETY: i * PAGE stays inside the mapping
+    fn touch(&self) { for i in 0..PAGES { unsafe { self.0.add(i * PAGE).write_volatile(1) } } }
+    // SAFETY: same mapping; nothing holds a reference into it
+    fn give_back(&self) { assert_eq!(unsafe { madvise(self.0, PAGES * PAGE, 4) }, 0) }
+}
+
+fn attach_or_die() { assert!(probe::wait_attached(Duration::from_secs(5)), "the parasite never attached"); }
+
+fn plain(n: u64, key: &mut impl Write, mode: char) {
+    let m = Mem::new();
+    attach_or_die();
+    for i in 0..n {
+        let sabotage = i % 1000 == 999 && matches!(mode, 'b' | 'c');
+        if sabotage && mode == 'b' { m.give_back(); } // before the mark: the fault happens inside the piece
+        let p = piece!("op");
+        spin_work(if sabotage && mode == 'c' { 7500 } else { 150 }, i);
+        m.touch();
+        if sabotage { writeln!(key, "{} {}", p.start_tsc(), if mode == 'b' { "page_fault" } else { "own_code" }).unwrap(); }
+    }
+}
+
 fn main() {
     let v: Vec<String> = std::env::args().collect();
-    let (scenario, total, core) = (v[1].as_str(), v[2].parse::<u64>().unwrap().min(20_000_000), v[3].parse().unwrap());
+    let (sc, n, core) = (v[1].chars().next().unwrap(), v[2].parse::<u64>().unwrap().min(20_000_000), v[3].parse::<u32>().unwrap());
+    let mut key = std::io::BufWriter::new(std::fs::File::create(&v[4]).unwrap());
     pin_to_core(core);
-    let ring = Ring::create(&v[4], 1 << 16);
-    ring.publish_pid();
-    let mut key = std::io::BufWriter::new(std::fs::File::create(&v[5]).unwrap());
-    // SAFETY: fresh anonymous mapping, used only here, within the requested size
-    let m = unsafe { mmap(std::ptr::null_mut(), PAGES * PAGE, 3, 0x22, -1, 0) };
-    assert!(m as isize != -1);
-    // SAFETY: i * PAGE stays inside the mapping above
-    let touch = || for i in 0..PAGES { unsafe { m.add(i * PAGE).write_volatile(1) } };
-    touch();
-    let wait = now();
-    while !ring.is_ready() {
-        assert!(now() - wait < 5_000_000_000, "the parasite never showed up");
-        std::hint::spin_loop();
+    match sc {
+        'a' | 'b' | 'c' | 'd' => plain(n, &mut key, sc),
+        'e' => {
+            let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'd') });
+            plain(n, &mut std::io::sink(), 'd');
+            t.join().unwrap();
+        }
+        'g' => {
+            let m = Mem::new();
+            attach_or_die();
+            for i in 0..n / 2 {
+                let sabotage = i % 1000 == 999;
+                let outer = piece!("outer");
+                spin_work(100, i);
+                if sabotage { m.give_back(); }
+                let inner = piece!("inner");
+                spin_work(100, i);
+                m.touch();
+                if sabotage { writeln!(key, "{} child\n{} page_fault", outer.start_tsc(), inner.start_tsc()).unwrap(); }
+                drop(inner);
+            }
+        }
+        'h' => {
+            attach_or_die();
+            for i in 0..n / 4 {
+                let sabotage = i % 1000 == 999;
+                let p = piece!("op");
+                spin_work(150, i);
+                if sabotage { pin_to_core(core + 1); spin_work(150, i); pin_to_core(core); }
+                if sabotage { writeln!(key, "{} migrated", p.start_tsc()).unwrap(); }
+            }
+        }
+        'j' => {
+            attach_or_die();
+            let c = clock::Clock::open().unwrap();
+            let rounds = 80; // about 100 ns on a P-core
+            let mut external = vec![];
+            for r in 0..5 {
+                let a = clock::start();
+                for i in 0..n / 10 { std::hint::black_box(spin_work(rounds, i)); }
+                external.push(c.delta_ns(clock::end().0 - a) as f64 / (n / 10) as f64);
+                for i in 0..n / 10 { let _p = piece!("op"); std::hint::black_box(spin_work(rounds, i + r)); }
+            }
+            external.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            writeln!(key, "external_ns {:.1} {:.1} {:.1}", external[2], external[0], external[4]).unwrap();
+        }
+        _ => panic!("unknown scenario"),
     }
-    for n in 0..total {
-        let sabotage = n % 1000 == 999 && (scenario == "b" || scenario == "c");
-        // give the pages back BEFORE the clock starts; the fault happens inside the operation
-        // SAFETY: same mapping; nothing holds a reference into it
-        if sabotage && scenario == "b" { assert_eq!(unsafe { madvise(m, PAGES * PAGE, 4) }, 0); }
-        let start = now();
-        spin_work(if sabotage && scenario == "c" { 7500 } else { 150 }, start);
-        touch();
-        let end = now();
-        ring.push(Ticket { id: 0, _pad: 0, start, end });
-        if sabotage { writeln!(key, "{start} {}", if scenario == "b" { "page_fault" } else { "own_code" }).unwrap(); }
-    }
-    ring.mark_done();
+    key.flush().unwrap();
+    // give the parasite time to see the last tickets before the rings go away
+    std::thread::sleep(Duration::from_millis(30));
+    probe::cleanup();
 }

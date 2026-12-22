@@ -42,7 +42,7 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_micros(200));
         let after = c.to_ns(clock::start());
         let mut out = None;
-        k.drain(|t, e| if let Event::SwitchedOut { pid, .. } = e { if pid == me && out.is_none() { out = Some(t) } });
+        k.drain(|t, e| if let Event::Switch { prev, .. } = e { if prev == me && out.is_none() { out = Some(t) } });
         if let Some(t) = out { errs.push((t as i64 - before as i64, after as i64 - t as i64)); }
     }
     errs.sort();

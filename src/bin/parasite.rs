@@ -1,74 +1,147 @@
-//! parasite <ring> <core> <report> [--fake] [--kernel <victim core>]
-//! Takes its own core, drains the victim's ring and, with --kernel, the victim core's kernel events, live.
-//! Writes one line per slow operation: "start end piece evidence cause".
-use parasite::{kernel::{self, Event, Kernel}, now, pin_to_core, Histogram, Ring, Ticket, PIECES};
-use std::{collections::VecDeque, io::Write};
-/// The first operations only teach what normal looks like.
+//! parasite record --pid <pid> --cores <c1,c2..> [--core <own core>] [--for <secs> | --until-exit]
+//!                 [--out <file>] [--no-kernel] [--fake]
+//!
+//! Attaches to the rings an instrumented process publishes in /dev/shm/parasite-<pid>/, watches the
+//! kernel on the given cores, and accounts for every operation. Writes a report (see README).
+use parasite::{account, clock::{self, Clock}, kernel::Kernel, pin_to_core, probe, Histogram, Ring, Ticket};
+use std::{collections::{BTreeMap, HashMap, VecDeque}, io::Write, time::{Duration, Instant}};
+
+/// The first operations of each (piece, cpu) only teach what normal looks like.
 const WARMUP: u64 = 10_000;
-/// Slow means more than this many times the piece's p50.
+/// Slow means more than this many times the p50 of its (piece, cpu).
 const SLOW_FACTOR: u64 = 5;
-const MAX_SLOW: usize = 1_000_000;
-const MAX_WINDOW: usize = 2_000_000;
-/// With no new kernel event for this long after the victim ends, classify with what we have.
-const PATIENCE_NS: u64 = 20_000_000;
+/// An operation is judged once the clock is this far past its end, so every core's events are in.
+const SETTLE_NS: u64 = 2_000_000;
+const MAX_SLOW_LINES: usize = 1_000_000;
+
+#[derive(Default)]
+struct Stats { p50: u64, dur: Histogram, own: Histogram, kernel: u64, off: u64, irq: u64, soft: u64, faults: u64, migrated: u64, crossed: u64, slow: u64 }
+
+/// Per ring: pending tickets and, per depth, what the children of the open parent did.
+struct Thread { ring: Ring, tid: u32, mark_cost_ns: u64, pending: VecDeque<Ticket>, kids: Vec<Kids> }
+#[derive(Default, Clone)]
+struct Kids { time: u64, kernel: u64, slowest: Option<(u16, u64)> }
+
+fn arg<'a>(v: &'a [String], k: &str) -> Option<&'a str> { v.iter().position(|x| x == k).map(|i| v[i + 1].as_str()) }
 
 fn main() {
     let v: Vec<String> = std::env::args().collect();
+    if v.get(1).map(String::as_str) != Some("record") { eprintln!("usage: parasite record --pid <pid> --cores 2,3 [--core 9] [--for 10 | --until-exit] [--out report.txt]"); std::process::exit(2); }
+    let pid: u32 = arg(&v, "--pid").expect("--pid").parse().unwrap();
+    let cores: Vec<u32> = arg(&v, "--cores").expect("--cores").split(',').map(|c| c.parse().unwrap()).collect();
     let fake = v.iter().any(|x| x == "--fake");
-    let kernel_cpu: Option<i32> = v.iter().position(|x| x == "--kernel").map(|i| v[i + 1].parse().unwrap());
-    pin_to_core(v[2].parse().unwrap());
-    let mut kern = kernel_cpu.map(|c| Kernel::open(c).unwrap_or_else(|e| { eprintln!("parasite: {e}"); std::process::exit(3) }));
-    let t0 = now();
-    let mut ring = loop {
-        if std::path::Path::new(&v[1]).exists() { break Ring::open(&v[1]); }
-        assert!(now() - t0 < 5_000_000_000, "the victim never created the ring");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    let until_exit = v.iter().any(|x| x == "--until-exit");
+    let for_s: Option<f64> = arg(&v, "--for").map(|x| x.parse().unwrap());
+    let out = arg(&v, "--out").unwrap_or("parasite-report.txt").to_string();
+    if let Some(c) = arg(&v, "--core") { pin_to_core(c.parse().unwrap()); }
+    let mut kernels: Vec<(u32, Kernel)> = if v.iter().any(|x| x == "--no-kernel") { vec![] } else {
+        cores.iter().map(|&c| (c, Kernel::open(c as i32).unwrap_or_else(|e| { eprintln!("parasite: {e}"); std::process::exit(3) }))).collect()
     };
-    let mut hist: Vec<Histogram> = PIECES.iter().map(|_| Histogram::new()).collect();
-    let (mut pending, mut window) = (VecDeque::<Ticket>::new(), VecDeque::<(u64, Event)>::new());
-    let mut out: Vec<(Ticket, String)> = Vec::with_capacity(4096);
-    let (mut total, mut discarded, mut rng, mut watermark, mut last_ev) = (0u64, 0u64, 0x9E3779B97F4A7C15u64, 0u64, now());
-    ring.mark_ready();
-    let mut pid = 0;
+    let clk = kernels.first().and_then(|k| k.1.clock).or_else(|| Clock::open().ok()).expect("no TSC conversion available");
+    let dir = probe::dir(pid);
+    let (t0, mut last_scan, mut last_prune) = (Instant::now(), Instant::now() - Duration::from_secs(1), Instant::now());
+    let mut threads: Vec<Thread> = vec![];
+    let mut names: HashMap<u16, String> = HashMap::new();
+    let mut acc = account::Kernel::default();
+    let mut stats: BTreeMap<(u16, u16), Stats> = BTreeMap::new();
+    let mut slow_lines: Vec<String> = vec![];
+    let (mut tickets, mut slow_discarded, mut rng, mut exited_at) = (0u64, 0u64, 0x9E3779B97F4A7C15u64, None::<Instant>);
     loop {
-        let done = ring.is_done();
-        if pid == 0 { pid = ring.pid(); }
-        let n = ring.drain(|t| {
-            let d = t.end - t.start;
-            let h = &mut hist[t.id as usize];
-            let slow = h.count() >= WARMUP && (d > SLOW_FACTOR * h.quantile(0.5)
-                || (fake && { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng % 500 == 0 }));
-            if slow { if pending.len() + out.len() < MAX_SLOW { pending.push_back(t) } else { discarded += 1 } }
-            h.add(d);
-        });
-        total += n;
-        let mut nk = 0;
-        if let Some(k) = kern.as_mut() {
-            nk = k.drain(|t, e| { watermark = watermark.max(t); window.push_back((t, e)); });
-            if nk > 0 { last_ev = now(); }
-            while window.len() > MAX_WINDOW { window.pop_front(); }
+        if last_scan.elapsed() > Duration::from_millis(5) {
+            last_scan = Instant::now();
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let n = e.file_name().into_string().unwrap_or_default();
+                    if let Some(tid) = n.strip_prefix("t-").and_then(|t| t.parse::<u32>().ok()) {
+                        if threads.iter().all(|t| t.tid != tid) {
+                            if let Ok(mut r) = Ring::open(&format!("{dir}/{n}")) {
+                                r.attach();
+                                let mc = clk.delta_ns(r.mark_cost());
+                                threads.push(Thread { ring: r, tid, mark_cost_ns: mc, pending: VecDeque::new(), kids: vec![] });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(s) = std::fs::read_to_string(format!("{dir}/names")) {
+                for l in s.lines() { if let Some((i, n)) = l.split_once(' ') { if let Ok(i) = i.parse() { names.entry(i).or_insert_with(|| n.to_string()); } } }
+            }
+            if exited_at.is_none() && until_exit && !std::path::Path::new(&format!("/proc/{pid}")).exists() { exited_at = Some(Instant::now()); }
         }
-        // classify pending operations once the kernel stream has passed their end (or patience ran out)
-        let give_up = kern.is_none() || done && n == 0 && now() - last_ev > PATIENCE_NS;
-        while let Some(t) = pending.front().copied() {
-            if !(give_up || t.end < watermark) { break; }
-            pending.pop_front();
-            let c = if fake { ["- off_cpu", "- page_fault", "- own_code"][out.len() % 3].to_string() }
-                else if kern.is_some() {
-                    let a = window.partition_point(|e| e.0 < t.start);
-                    kernel::cause(pid, window.range(a..).take_while(|e| e.0 <= t.end))
-                } else { "- unexplained".into() };
-            out.push((t, c));
+        let mut work = 0;
+        for (c, k) in kernels.iter_mut() { work += k.drain(|t, e| acc.event(*c, t, e)); }
+        for th in threads.iter_mut() { work += th.ring.drain(|t| th.pending.push_back(t)) as usize; }
+        let now_ns = clk.to_ns(clock::start());
+        let finishing = exited_at.map_or(false, |t| t.elapsed() > Duration::from_millis(20))
+            || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s + 0.05);
+        for th in threads.iter_mut() {
+            while let Some(t) = th.pending.front().copied() {
+                let (s, e) = (clk.to_ns(t.start), clk.to_ns(t.end));
+                if !finishing && e + SETTLE_NS > now_ns { break; }
+                th.pending.pop_front();
+                tickets += 1;
+                work += 1;
+                let dur = e.saturating_sub(s);
+                let cpus = [t.start_cpu as u32, t.end_cpu as u32];
+                let cpus = if t.start_cpu == t.end_cpu { &cpus[..1] } else { &cpus[..] };
+                let b = if kernels.is_empty() { account::Breakdown::default() } else { acc.explain(th.tid, cpus, s, e) };
+                let d = t.depth as usize;
+                if th.kids.len() < d + 2 { th.kids.resize(d + 2, Kids::default()); }
+                let kids = std::mem::take(&mut th.kids[d + 1]);
+                let st = stats.entry((t.piece, t.end_cpu)).or_default();
+                // the p50 moves slowly: recompute it every 1,024 operations instead of scanning the histogram each time
+                if st.dur.count() % 1024 == 0 { st.p50 = st.dur.quantile(0.5); }
+                let p50 = st.p50;
+                let warm = st.dur.count() >= WARMUP;
+                let own = dur.saturating_sub(kids.time).saturating_sub(b.kernel_ns.saturating_sub(kids.kernel)).saturating_sub(th.mark_cost_ns);
+                st.dur.add(dur); st.own.add(own);
+                st.kernel += b.kernel_ns; st.off += b.off_ns(); st.irq += b.irq_ns(); st.soft += b.softirq_ns(); st.faults += b.faults.len() as u64;
+                let migrated = (t.start_cpu != t.end_cpu).then_some((t.start_cpu as u32, t.end_cpu as u32)).or(b.migration());
+                st.migrated += migrated.is_some() as u64;
+                st.crossed += (t.start_tid != 0 && t.start_tid != th.tid) as u64;
+                let excess = dur.saturating_sub(p50);
+                let slow = warm && (dur > SLOW_FACTOR * p50 || (fake && { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng % 500 == 0 }));
+                // tell the parent what this child did
+                let k = &mut th.kids[d];
+                k.time += dur; k.kernel += b.kernel_ns;
+                if slow && k.slowest.map_or(true, |x| excess > x.1) { k.slowest = Some((t.piece, excess)); }
+                if slow {
+                    st.slow += 1;
+                    let child = kids.slowest.map(|(p, x)| (names.get(&p).map_or("?", |s| s.as_str()).to_string(), x));
+                    let (ev, cause) = if fake { ("-".to_string(), ["off_cpu", "page_fault", "own_code"][slow_lines.len() % 3]) }
+                        else { account::verdict(&b, excess, migrated, child.as_ref().map(|(n, x)| (n.as_str(), *x))) };
+                    if slow_lines.len() < MAX_SLOW_LINES {
+                        let name = names.get(&t.piece).map_or("?", |s| s.as_str());
+                        slow_lines.push(format!("{} {} {} {name} {} {dur} {} {ev} {cause}", t.start, t.end, th.tid, t.end_cpu, b.kernel_ns));
+                    } else { slow_discarded += 1; }
+                }
+            }
         }
-        // forget events older than the oldest pending operation
-        let limit = pending.front().map_or(watermark.saturating_sub(50_000_000), |t| t.start);
-        while window.front().map_or(false, |e| e.0 < limit.saturating_sub(1_000_000)) { window.pop_front(); }
-        if done && n == 0 && pending.is_empty() && nk == 0 { break; }
-        if n == 0 && nk == 0 { std::hint::spin_loop(); }
+        if last_prune.elapsed() > Duration::from_millis(1) {
+            last_prune = Instant::now();
+            if let Some(b) = threads.iter().filter_map(|t| t.pending.front()).map(|t| clk.to_ns(t.start)).min() { acc.prune(b.saturating_sub(SETTLE_NS)); }
+            else { acc.prune(now_ns.saturating_sub(4 * SETTLE_NS)); }
+        }
+        if finishing && threads.iter().all(|t| t.pending.is_empty()) && work == 0 { break; }
+        if exited_at.is_none() && for_s.is_none() && !until_exit && t0.elapsed() > Duration::from_secs(3600) { break; }
+        if work == 0 { std::hint::spin_loop(); }
     }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&v[3]).unwrap());
-    let lost_k = kern.as_ref().map_or(0, |k| k.lost);
-    writeln!(f, "# operations {total} dropped {} slow_discarded {discarded} kernel_events_lost {lost_k} p50 {} p999 {}",
-        ring.dropped(), hist[0].quantile(0.5), hist[0].quantile(0.999)).unwrap();
-    for (t, c) in &out { writeln!(f, "{} {} {} {c}", t.start, t.end, PIECES[t.id as usize]).unwrap(); }
+    for t in &threads { t.ring.detach(); }
+    // report
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+    let dropped: u64 = threads.iter().map(|t| t.ring.dropped()).sum();
+    let lost: u64 = kernels.iter().map(|k| k.1.lost).sum();
+    writeln!(f, "# parasite report pid {pid} cores {} seconds {:.2} threads {} tickets {tickets} dropped {dropped} kernel_events_lost {lost} slow_discarded {slow_discarded}",
+        cores.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","), t0.elapsed().as_secs_f64(), threads.len()).unwrap();
+    for t in &threads { writeln!(f, "# thread {} mark_cost_ns {}", t.tid, t.mark_cost_ns).unwrap(); }
+    if let Some((_, k)) = kernels.first() { if !k.skipped.is_empty() { writeln!(f, "# events refused by the kernel (not watched): {}", k.skipped.join(" ")).unwrap(); } }
+    writeln!(f, "## pieces: piece cpu n p50 p99 p999 max own_p50 own_p99 kernel% off_cpu_ns irq_ns softirq_ns faults migrated crossed slow").unwrap();
+    for ((p, c), s) in &stats {
+        let sum_dur: f64 = s.dur.mean() * s.dur.count() as f64;
+        writeln!(f, "{} {c} {} {} {} {} {} {} {} {:.3} {} {} {} {} {} {} {}", names.get(p).map_or("?", |s| s.as_str()), s.dur.count(), s.dur.quantile(0.5), s.dur.quantile(0.99),
+            s.dur.quantile(0.999), s.dur.max(), s.own.quantile(0.5), s.own.quantile(0.99), 100.0 * s.kernel as f64 / sum_dur.max(1.0),
+            s.off, s.irq, s.soft, s.faults, s.migrated, s.crossed, s.slow).unwrap();
+    }
+    writeln!(f, "## slow: start_tsc end_tsc tid piece cpu dur_ns kernel_ns evidence cause").unwrap();
+    for l in &slow_lines { writeln!(f, "{l}").unwrap(); }
 }
