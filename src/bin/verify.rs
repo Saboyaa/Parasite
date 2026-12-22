@@ -21,7 +21,7 @@ fn slow_lines(rep: &str) -> Vec<Slow> {
 /// "## pieces" lines: (piece, cpu) -> columns
 fn pieces(rep: &str) -> HashMap<(String, u32), Vec<f64>> {
     rep.lines().skip_while(|l| !l.starts_with("## pieces")).skip(1).take_while(|l| !l.starts_with("##"))
-        .map(|l| { let c: Vec<&str> = l.split(' ').collect(); ((c[0].to_string(), c[1].parse().unwrap()), c[2..].iter().map(|x| x.parse().unwrap()).collect()) }).collect()
+        .map(|l| { let c: Vec<&str> = l.split(' ').collect(); ((c[0].to_string(), c[1].parse().unwrap()), c[2..].iter().map(|x| x.parse().unwrap_or(f64::NAN)).collect()) }).collect()
 }
 fn header(rep: &str, k: &str) -> u64 { rep.lines().next().unwrap_or("").split(' ').skip_while(|w| *w != k).nth(1).map_or(0, |x| x.parse().unwrap()) }
 fn key_lines(p: &str) -> Vec<(u64, String)> {
