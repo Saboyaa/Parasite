@@ -150,7 +150,8 @@ impl Kernel {
         let time = u64::from_ne_bytes(r[8..16].try_into().unwrap());
         let raw = &r[20..20 + u32_at(16) as usize];
         let raw_u32 = |o: usize| u32::from_ne_bytes(raw[o..o + 4].try_into().unwrap());
-        let text = |s: &[u8]| String::from_utf8_lossy(s.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+        // Names go into space-separated report lines and comma-separated evidence: "Socket Thread" -> "Socket_Thread"
+        let text = |s: &[u8]| crate::field(&String::from_utf8_lossy(s.split(|&b| b == 0).next().unwrap_or(&[])));
         let e = match self.kinds.get(&u16::from_ne_bytes(raw[0..2].try_into().unwrap()))? {
             Kind::Switch { prev_pid, next_pid, next_comm } => Event::Switch { prev: raw_u32(*prev_pid), next: raw_u32(*next_pid), next_comm: text(&raw[*next_comm..*next_comm + 16]) },
             Kind::Fault => Event::PageFault { tid },

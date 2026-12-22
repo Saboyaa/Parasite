@@ -69,7 +69,7 @@ fn main() {
                 }
             }
             if let Ok(s) = std::fs::read_to_string(format!("{dir}/names")) {
-                for l in s.lines() { if let Some((i, n)) = l.split_once(' ') { if let Ok(i) = i.parse() { names.entry(i).or_insert_with(|| n.to_string()); } } }
+                for l in s.lines() { if let Some((i, n)) = l.split_once(' ') { if let Ok(i) = i.parse() { names.entry(i).or_insert_with(|| parasite::field(n)); } } }
             }
             if exited_at.is_none() && until_exit && !std::path::Path::new(&format!("/proc/{pid}")).exists() { exited_at = Some(Instant::now()); }
         }

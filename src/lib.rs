@@ -188,3 +188,19 @@ impl Histogram {
 }
 impl Default for Histogram { fn default() -> Self { Self::new() } }
 
+
+/// Makes a name safe for the report: no spaces (columns), commas (evidence fields) or '=' (key=value).
+pub fn field(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_whitespace() || c == ',' || c == '=' { '_' } else { c }).collect();
+    if t.is_empty() { "?".into() } else { t }
+}
+
+#[cfg(test)]
+mod field_tests {
+    #[test]
+    fn report_fields_have_no_separators() {
+        assert_eq!(super::field("Socket Thread"), "Socket_Thread");
+        assert_eq!(super::field("a,b=c"), "a_b_c");
+        assert_eq!(super::field(""), "?");
+    }
+}
