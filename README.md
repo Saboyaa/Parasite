@@ -28,7 +28,9 @@ fn on_packet(p: &[u8]) {
 // async: total span, time actually polled (running) and time waiting, with any executor (Tokio included)
 let resp = parasite::traced!("fetch", client.get(url)).await;
 ```
-Hardware counters (cycles, instructions, last-level cache misses, read with `rdpmc` at each mark) are opt-in: start the program with `PARASITE_HW=1`.
+Hardware counters (cycles, instructions, last-level cache misses, kernel-mode cycles, read with `rdpmc` at each mark) are opt-in: start the program with `PARASITE_HW=1`.
+
+A thread's first mark calibrates for ~20 ms. Do it when the thread starts: call `parasite::probe::register_thread()` there, or with Tokio, `Builder::new_multi_thread().on_thread_start(parasite::probe::register_thread)`. Full example: `examples/tokio.rs` (on this laptop: 40,000 marks from two workers, 0 lost; each request ~3 µs polled, 99.9% of its span waiting, about half resumed on another worker).
 ```
 sudo parasite record --pid $(pidof my-service) --cores 2,3 --core 9 --for 10 --out run.txt
 parasite report run.txt

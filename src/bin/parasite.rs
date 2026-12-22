@@ -224,12 +224,14 @@ fn report(path: &str) {
     let txt = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("{path}: {e}"); std::process::exit(2) });
     for l in txt.lines().take_while(|l| l.starts_with("# ")) { println!("{l}"); }
     let rows: Vec<Vec<&str>> = txt.lines().skip_while(|l| !l.starts_with("## pieces")).skip(1).take_while(|l| !l.starts_with("##")).map(|l| l.split(' ').collect()).collect();
-    println!("\n{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6}",
-        "piece", "cpu", "n", "p50", "p99", "p99.9", "max", "own p50", "own p99", "kernel%", "faults", "migr", "slow");
+    println!("\n{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>7} {:>6} {:>7} {:>6} {:>7} {:>6}",
+        "piece", "cpu", "n", "p50", "p99", "p99.9", "max", "own p50", "own p99", "kernel%", "wait%", "faults", "migr", "crossed", "slow");
     for c in &rows {
-        println!("{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>6}% {:>7} {:>6} {:>6}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[13], c[14], c[16]);
+        let (w, r) = (c.get(17).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0), c.get(18).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0));
+        let wait = if w + r > 0.0 { format!("{:.1}%", 100.0 * w / (w + r)) } else { "-".into() };
+        println!("{:<20} {:>3} {:>10} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>6}% {:>6} {:>7} {:>6} {:>7} {:>6}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], wait, c[13], c[14], c[15], c[16]);
     }
-    println!("(times in ns; own = minus kernel time, children and mark offset)");
+    println!("(times in ns; own = minus kernel time, children and mark offset; async pieces: own = time being polled)");
     let slow: Vec<Vec<&str>> = txt.lines().skip_while(|l| !l.starts_with("## slow")).skip(1).map(|l| l.split(' ').collect()).collect();
     let mut by: BTreeMap<(&str, &str), (u64, u64, Vec<String>)> = BTreeMap::new();
     for c in &slow {
