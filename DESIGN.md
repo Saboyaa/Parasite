@@ -82,10 +82,19 @@ What `verify` caught:
 
 Result: 5 consecutive passes of all fifteen checks (A, F, B, C, D, E, G×2, H, I, J, K×2, L, M), 0 lost; the fake parasite fails A, B, C, I, K, L.
 
+## 1.2 (2026-12-22): the P-core stalls, hidden kernel work, frequency switches
+- **P-core stalls explained.** Scenario D with `PARASITE_HW=1`: the 1.0–1.4 µs operations with no kernel event ran at 0.32–0.41 core cycles per TSC tick against a typical 1.95: the clock stopped. `slow_clock` catches them.
+- **Fourth counter: kernel-mode cycles.** Some 2–18 µs operations retired the usual ~1,870 instructions yet burned tens of thousands of cycles in kernel mode with no tracepoint: `hidden_kernel` (NMIs, `irq_work`, untraced parts of IPIs).
+- **Scenario N** (`clocker` switches cpu2's max frequency every 5 ms). Histogram of verdicts by time since the switch: 0–50 µs IPI + hidden kernel, 50–125 µs `slow_clock` (67 of 68), then background. The first check ("everything near a switch is slow_clock", 300 µs window) failed at 44% and was wrong: a switch is a chain. Now: within 125 µs (measured), every slow op is explained by the chain or by its own kernel event (background, as in D), and `slow_clock` is ≥5× more frequent there than elsewhere.
+- **`performance` governor experiment:** inconclusive on this laptop (see README).
+- **Cost with counters:** ~68 ns per piece vs ~34 without; reported duration 3–22% above the op alone (3 runs). Tried to cut the plain mark cost by merging the thread-locals into one: it got worse (37–42 ns, J failed); reverted. Keeping the ticket at 48 bytes (async polls share the counters' slot) brought it back to 34–37.
+- **What `verify` caught:** `off_cpu` named the first task that came in (a `kworker` for a few µs) instead of the one that held the core (the thief, 400 µs): E fell to 93%. Now the longest holder is named, from each core's switch history (bounded to 1 s). Then A and D failed once: names with spaces ("Socket Thread") shifted report columns so evidence looked missing. Names are now sanitized.
+
+Result: 5 consecutive passes of all sixteen checks, 0 lost; the fake parasite fails all; clippy clean.
+
 ## Next
-- Measure the extra cost to the program with `PARASITE_HW=1`.
-- A planted `slow_clock` scenario (needs root to change the frequency).
-- Explain the 1.2–1.5 µs P-core stalls with the counters on.
+- Attribute C-states separately from frequency changes (residency counters).
+- A Tokio integration example.
 
 ## Abandon if
 - the marks slow the victim more than the defects it looks for;
