@@ -94,7 +94,7 @@ fn read_oracle(data: &str) -> Oracle {
             _ => {}
         }
     }
-    for v in [&mut o.faults] { v.sort(); }
+    o.faults.sort();
     o.switches.sort();
     o.entries.sort_by_key(|e| e.0);
     o
