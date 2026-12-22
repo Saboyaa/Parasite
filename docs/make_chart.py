@@ -63,7 +63,7 @@ def svg(counts, runs, switches, t):
         o.append(f'<text x="{L - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{t["text2"]}">{int(v)}</text>')
     o.append(f'<text x="16" y="{T + ph / 2}" font-size="11.5" fill="{t["text2"]}" transform="rotate(-90 16 {T + ph / 2})" text-anchor="middle">slow operations</text>')
     # phase brackets
-    for a, b, label in [(10, 50, "kernel applies it (IPI)"), (60, 110, "clock stops")]:
+    for a, b, label in [(20, 50, "kernel applies it (IPI)"), (60, 110, "clock stops")]:
         x0, x1 = L + a / BIN_US * bw + 2, L + b / BIN_US * bw - 2
         o.append(f'<path d="M{x0:.1f} {T - 4} v-6 H{x1:.1f} v6" fill="none" stroke="{t["text2"]}" stroke-width="1"/>')
         o.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{T - 14}" font-size="11.5" text-anchor="middle" fill="{t["text"]}">{label}</text>')

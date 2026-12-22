@@ -5,7 +5,7 @@
 **Rule:** the public repo only ever contains synthetic victims. No code, names or numbers from any employer's system.
 
 ## What 1.0 must do
-1. **Instrument any Rust program** with a library: `let _p = parasite::piece!("decode");` (guard, nests). With the `parasite` cargo feature off, it compiles to nothing. With it on but no parasite attached, cost is one relaxed load and a branch.
+1. **Instrument any Rust program** with a library: `let _p = parasite::piece!("decode");` (guard, nests). With the `enabled` cargo feature (on by default) off, it compiles to nothing. With it on but no parasite attached, cost is two TSC reads and a relaxed load.
 2. **Cheap, exact marks.** Timestamps are raw TSC (`rdtsc`), converted to the kernel's perf clock with the `time_zero / time_mult / time_shift` the kernel publishes in the perf mmap page. Mark cost is **measured and reported** in every run, and subtracted.
 3. **Per thread.** Each instrumented thread has its own SPSC ring (single producer stays true). Tickets carry the thread id; kernel events are matched by thread id, not process id.
 4. **Several cores.** One kernel ring per watched core, merged by time on the parasite's core.
@@ -15,9 +15,9 @@
    - `migrated` (from core X to Y, `sched_migrate_task`)
    - `interrupt` (IRQ name, so a NIC queue shows as itself; entry/exit)
    - `softirq` (NET_RX, TIMER, RCU... entry/exit)
-   - `page_fault` (count and address class)
+   - `page_fault` (when, and how many)
    - `unexplained` (no event; reported with its duration and core)
-7. **Command line:** `parasite record --pid <pid> --core 9 --for 10s` writes a report; `parasite report` prints it. The instrumented program creates its rings in `/dev/shm/parasite-<pid>/`; the parasite attaches and detaches at will.
+7. **Command line:** `parasite record --pid <pid> --core 9 --for 10` writes a report; `parasite report` prints it. The instrumented program creates its rings in `/dev/shm/parasite-<pid>/`; the parasite attaches and detaches at will.
 8. **Tokio:** a piece that crosses an `.await` is reported with the threads it started and ended on, and its time is split into running and waiting.
 
 ## Done when (`verify`, 5 consecutive passes)

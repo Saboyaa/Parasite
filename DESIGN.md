@@ -95,13 +95,57 @@ Result: 5 consecutive passes of all sixteen checks, 0 lost; the fake parasite fa
 ## 1.3 (2026-12-22): Tokio example, idle states, wake-up cost
 - **Tokio example** (`examples/tokio.rs`): 2 workers, 20,000 requests awaiting a 200 µs timer. 40,000 marks, 0 lost; each request ~3 µs polled, 99.9% of its span waiting, about half resumed on another worker. The readable report now shows `wait%` and `crossed`. Workers should register at start (`on_thread_start`), since a thread's first mark calibrates for ~20 ms.
 - **Idle states:** `power:cpu_idle` per watched core, and `sched_wakeup`. An off-CPU stretch now carries the idle state the core spent longest in, `exit_ns` (core left idle → first task ran) and `runnable_ns` (thread woken → ran).
-- **What checking caught:** the first version reported a single "wake" time of ~33 µs. Raw `perf` showed why: sometimes another task (Obsidian, a Firefox thread) ran first and the victim waited its turn. Split into `exit_ns` and `runnable_ns`. Cross-checked against a raw `perf record` of 203 sleeps analysed separately: idle exit to first task median 24 µs (p90 36 µs), woken to running median 3.3 µs (p90 15 µs); the parasite's own runs give 16–36 µs and ~3 µs.
+- **What checking caught:** the first version reported a single "wake" time of ~33 µs. Raw `perf` showed why: sometimes another task (a desktop app, a Firefox thread) ran first and the victim waited its turn. Split into `exit_ns` and `runnable_ns`. Cross-checked against a raw `perf record` of 203 sleeps analysed separately: idle exit to first task median 24 µs (p90 36 µs), woken to running median 3.3 µs (p90 15 µs); the parasite's own runs give 16–36 µs and ~3 µs.
 - **Scenario O:** 1 in 1,000 operations sleeps 1 ms inside its piece; must be `off_cpu` with idle state, `exit_ns` and `runnable_ns`.
 
 Result: 5 consecutive passes of all seventeen checks, 0 lost; the fake parasite fails all; 9 unit tests; clippy clean.
 
+## 1.4 (2026-12-22): five independent reviews
+Five reviewers with no prior context looked at the code from five angles: unsafe and concurrency, attribution logic, honesty of the tests, claims versus evidence, and production readiness for a trading box. The last one said "no-go for production".
+
+**Production safety (the library runs inside the measured program):**
+- **SIGBUS.** Ring files were sparse, so a full `/dev/shm` or memory limit would kill the program on a later write. They are now `posix_fallocate`d and every page is touched at creation.
+- **Crashed recorder.** Rings stayed "attached" forever. The recorder now holds a 1 s lease (a TSC value in the ring header) and renews it; a producer that finds its ring full after the lease expired detaches. Scenario P: the recorder is killed with `kill -9` at 0.8 s, the victim runs ~13.5M operations in 3 s and ends detached, in every run. SIGINT/SIGTERM now detach and still write the report.
+- **Failure in a hot path.** A failed ring creation was retried on every mark (a syscall, possibly another 20 ms spin). A thread's state is now sticky-off on failure. Thread-locals use `try_with`, and nothing in a mark can panic.
+- **Files and security.** `/dev/shm/parasite-<pid>` is predictable: another user could pre-create it and plant a symlink. Now the directory is created 0700 and its owner and mode are checked, a stale directory from an earlier process with the same pid is cleared, and files are opened with `O_NOFOLLOW`/`O_EXCL`.
+- **Leaks.** Rings now unmap on drop, and each thread's file is removed when the thread exits.
+- **fork.** A child no longer writes into the parent's ring.
+- **Pieces across `.await`.** A `Piece` is now `!Send`.
+- **Cores ≥ 64.** Pinning used a 64-bit mask, so `--core 70` pinned to core 6. It now uses a 1024-bit `cpu_set_t`.
+- **Hybrid PMUs.** A stale `rdpmc` index after moving between core types could fault. Counters are now only enabled when the thread's affinity is within one core type. Also, `Counters` closes its fds on failure and on drop, and a torn `width` read is guarded.
+- **Reader.** `Ring::open` validates size and capacity. `drain` uses the validated capacity, clamps a producer that lapped it, and the ring index is a power-of-two mask.
+
+**Attribution fixes:**
+- **Prune dropped history that in-flight operations still needed.** Operations longer than ~4–8 ms lost the start of their kernel record. History is now a fixed window (`--max-piece-ms`, default 1 s), and longer pieces mark the report invalid.
+- **Merge cutoff.** The cutoff is now read before draining, not after.
+- **Unwatched cores.** A piece on an unwatched core is now `unwatched_core` instead of being "explained".
+- **Hardware counters.** A page fault no longer beats the counters when its kernel time doesn't explain the delay. Counters are ignored when the thread left the CPU, because they stop counting off it. `hidden_kernel` subtracts the cycles of traced handlers. `more_work` versus `cache_miss` is decided by which explains more cycles (extra instructions are costed at the piece's typical CPI).
+- **Recorder memory is now bounded:** pending tickets and queued events are capped, and drops are counted. Every report ends with `valid yes|no(...)`.
+- **Evidence named a clipped time.** For a handler that started before the operation, `ev=` gave the operation's start instead of the event's real time. The oracle caught this. Evidence now always names the real event time.
+
+**The verifier, made honest** (reviewer: "D and F are much weaker than their names suggest"):
+- **Oracle.** `perf record` runs alongside every scenario except N and P. Each accusation naming a kernel event must match one perf saw, and off-CPU durations must match perf's switches.
+  - Bounds were set from pilot runs. Two sessions stamp the same event separately, and the second lagged up to ~2.5 µs under load, so times and durations are matched within 5 µs.
+  - The real parasite disagreed with perf on 0–1.1% of accusations, all of them long timer interrupts. The bound is 2%.
+  - The oracle found two bugs in the verifier itself: the 1 µs tolerance was too tight, and perf's `[action=NET_RX]` field was not parsed.
+- **Fake parasite.** It now lies plausibly: well-formed evidence with made-up times. The oracle contradicts 97–98% of it, and it fails every scenario. The old D check passed it.
+- **A/E recall.** The denominator is now every thief burst inside the victim's measured window, not only the bursts the parasite flagged.
+  - The first run gave 73%. The victim spent ~25% of its time between pieces, writing tickets, so a burst landing there is inside no piece.
+  - A and E now use ~6 µs operations (time between pieces <1%), and the window starts after the 10,000-operation warm-up.
+- **F** compares each thief accusation's off-CPU time with perf's, within 5 µs. It is no longer bounded only by the median.
+- **B** has precision.
+- **I.** Background events (timer ticks, other softirqs) also land near bursts. Slow ops near bursts must be ≥95% explained by NET_RX or by another oracle-confirmed event, and NET_RX must be ≥85% of them. The 85% was set after pilot runs showed 91–98%.
+- **N runs without the oracle.** Its verdict comes from CPU counters, which perf can't check, and the oracle's extra kernel work on the watched core diluted its signal (10–36× fell to 4–7×). N's 125 µs window comes from the pilot runs in 1.2 and is now fixed; later runs are judged with it.
+- **J and N are environment-sensitive.** In the last 5 full runs (32 checks each), 3 passed completely, and 2 each had one failure at a limit: J at 5.x% (limit 5%), N at 93% explained (limit 95%). Over the afternoon, core 2's typical cycles per TSC tick fell from 1.95 to 0.82 as the laptop heated up. The limits were not changed.
+- **Memory.** `run.sh` measured the whole scope, cargo included. The recorder now reports its own peak RSS: 7–30 MB.
+
+**Measurements the README cites, with their source:**
+- `performance` versus `powersave` governor on core 2: 3 alternating runs of scenario D with counters on (2026-12-22). `slow_clock` counts were 57/25/325 versus 139/229/132.
+- Preemptions by a Wi-Fi IRQ thread, a touchpad IRQ thread, a sound thread and `kworker`s: seen in scenario A and D reports (5–200 µs).
+
 ## Next
-- Nothing planned. Use it on a real service and let what it finds decide.
+- A runtime kill switch, and a measured figure for what the tracepoints cost the watched cores.
+- Use it on a real service and let what it finds decide.
 
 ## Abandon if
 - the marks slow the victim more than the defects it looks for;

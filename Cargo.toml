@@ -1,8 +1,8 @@
 [package]
 name = "parasite"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
-description = "Takes one CPU core for a few seconds, watches another core, and says why each slow operation was slow."
+description = "Takes one CPU core, watches the cores a program runs on, and says where every nanosecond of each operation went, with the kernel event that proves it."
 license = "MIT"
 
 [features]

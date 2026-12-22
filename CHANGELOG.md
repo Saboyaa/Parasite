@@ -2,6 +2,13 @@
 
 Every version passed `verify` 5 times in a row before it was tagged. What the tests caught on the way, with numbers, is in [DESIGN.md](DESIGN.md).
 
+## 1.4.0 (2026-12-22)
+After five independent reviews:
+- Production safety: preallocated and pre-touched rings (no SIGBUS); a lease so a killed recorder costs the program nothing (scenario P); sticky-off on failure, no panics in marks; owner-only directory with symlink checks; rings removed when threads exit; fork-safe; `Piece` is `!Send`; cores up to 1023; hardware counters only on one core type; validated ring reads.
+- Attribution: fixed history window (`--max-piece-ms`) instead of pruning data in-flight operations needed; merge cutoff read before draining; `unwatched_core`; counters ignored when the thread left the CPU; `hidden_kernel` net of traced handlers; `more_work` vs `cache_miss` by cycles; evidence names the real event time.
+- Recorder: bounded memory, `valid yes|no(...)` in every report, clean exit on SIGINT/SIGTERM, own peak RSS reported.
+- Verifier: `perf record` as an independent oracle; a plausibly lying fake; recall against every burst in the victim's window; F against perf's durations; precision in B; I judged with oracle-confirmed background.
+
 ## 1.3.0 (2026-12-22)
 - Idle states: an off-CPU stretch reports the idle state (`C1E`…`C10`), the core's wake-up cost (`exit_ns`) and the thread's wait for its turn (`runnable_ns`). Scenario O.
 - Tokio example (`examples/tokio.rs`); the report shows `wait%` and `crossed`.
