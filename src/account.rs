@@ -31,6 +31,8 @@ pub struct Kernel {
     open_off: HashMap<u32, (u64, String, u32)>,
     /// per thread: page fault times, sorted
     faults: HashMap<u32, VecDeque<u64>>,
+    /// per core: every switch (time, who came in), to find who held the core longest while a thread was out
+    switches: HashMap<u32, VecDeque<(u64, String)>>,
 }
 
 /// What the kernel did during one operation. Durations in ns.
@@ -55,8 +57,12 @@ impl Kernel {
     pub fn event(&mut self, core: u32, t: u64, e: Event) {
         match e {
             Event::Switch { prev, next, next_comm } => {
+                self.switches.entry(core).or_default().push_back((t, next_comm.clone()));
                 if prev != 0 { self.open_off.insert(prev, (t, next_comm, core)); }
-                if let Some((out, who, from)) = self.open_off.remove(&next) { self.off.entry(next).or_default().push_back(Off { out, back: t, who, from, to: core }); }
+                if let Some((out, first, from)) = self.open_off.remove(&next) {
+                    let who = self.longest(from, out, t).unwrap_or(first);
+                    self.off.entry(next).or_default().push_back(Off { out, back: t, who, from, to: core });
+                }
             }
             Event::PageFault { tid } => self.faults.entry(tid).or_default().push_back(t),
             Event::Enter(n) => self.open_handlers.entry(core).or_default().push((t, n)),
@@ -68,6 +74,19 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// Who held core `c` longest during [a, b], from its switch history.
+    fn longest(&self, c: u32, a: u64, b: u64) -> Option<String> {
+        let q = self.switches.get(&c)?;
+        let i = q.partition_point(|x| x.0 < a);
+        let seg: Vec<&(u64, String)> = q.range(i..).take_while(|x| x.0 < b).collect();
+        let mut by: Vec<(&str, u64)> = vec![];
+        for (k, (t, who)) in seg.iter().enumerate() {
+            let end = seg.get(k + 1).map_or(b, |n| n.0);
+            match by.iter_mut().find(|x| x.0 == who.as_str()) { Some(x) => x.1 += end - t, None => by.push((who, end - t)) }
+        }
+        by.into_iter().max_by_key(|x| x.1).map(|x| x.0.to_string())
     }
 
     /// Everything the kernel did to thread `tid` on `cpus` during [s, e].
@@ -107,6 +126,10 @@ impl Kernel {
         for q in self.handlers.values_mut() { while q.front().is_some_and(|h| h.1 < t && h.0 + MAX_HANDLER_NS < t) { q.pop_front(); } }
         for q in self.off.values_mut() { while q.front().is_some_and(|x| x.back < t) { q.pop_front(); } }
         for q in self.faults.values_mut() { while q.front().is_some_and(|x| *x < t) { q.pop_front(); } }
+        // keep switch history as long as some thread may still be out
+        // (bounded: threads asleep for over a second would otherwise keep it forever)
+        let oldest_out = self.open_off.values().map(|o| o.0).min().unwrap_or(t).min(t).max(t.saturating_sub(1_000_000_000));
+        for q in self.switches.values_mut() { while q.len() > 1 && q[1].0 < oldest_out { q.pop_front(); } }
         self.off.retain(|_, q| !q.is_empty());
         self.faults.retain(|_, q| !q.is_empty());
     }
@@ -174,6 +197,15 @@ mod tests {
         assert_eq!(b.off_cpu, vec![Off { out: 100, back: 500, who: "thief".into(), from: 2, to: 2 }]);
         assert_eq!(b.kernel_ns, 400);
         assert_eq!(k.explain(9, &[2], 50, 600).off_cpu, vec![]); // the thief was never switched out and back in
+    }
+
+    #[test]
+    fn names_who_held_the_core_longest() {
+        let mut k = Kernel::default();
+        k.event(3, 100, sw(7, 50, "kworker/3:2")); // victim out; a kworker runs briefly
+        k.event(3, 104, sw(50, 9, "thief"));       // then the thief takes the core
+        k.event(3, 500, sw(9, 7, "victim"));       // victim back
+        assert_eq!(k.explain(7, &[3], 0, 600).off_cpu[0].who, "thief");
     }
 
     #[test]
