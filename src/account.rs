@@ -50,6 +50,10 @@ pub struct Kernel {
 pub struct Breakdown {
     pub off_cpu: Vec<Off>,
     pub handlers: Vec<(u64, u64, String)>,
+    /// The real start time of each off-CPU stretch and handler (the intervals above are clipped to the
+    /// operation, so their starts can be the operation's start): this is what evidence must name.
+    pub off_events: Vec<u64>,
+    pub handler_events: Vec<u64>,
     pub faults: Vec<u64>,
     /// union of off-CPU and handler time inside the operation
     pub kernel_ns: u64,
@@ -123,7 +127,11 @@ impl Kernel {
         let clip = |a: u64, b: u64| (a.max(s), b.min(e));
         let mut b = Breakdown::default();
         if let Some(q) = self.off.get(&tid) {
-            for o in q.iter().filter(|x| x.out < e && x.back > s) { let (a, z) = clip(o.out, o.back); b.off_cpu.push(Off { out: a, back: z, ..o.clone() }); }
+            for o in q.iter().filter(|x| x.out < e && x.back > s) {
+                let (a, z) = clip(o.out, o.back);
+                b.off_cpu.push(Off { out: a, back: z, ..o.clone() });
+                b.off_events.push(o.out);
+            }
         }
         for c in cpus {
             if let Some(q) = self.handlers.get(c) {
@@ -131,7 +139,10 @@ impl Kernel {
                 for (hs, he, n) in q.range(lo..).take_while(|h| h.0 < e).filter(|h| h.1 > s) {
                     let (a, z) = clip(*hs, *he);
                     // a handler that ran while this thread was off-CPU belongs to someone else
-                    if !b.off_cpu.iter().any(|o| o.out <= a && z <= o.back) { b.handlers.push((a, z, n.clone())); }
+                    if !b.off_cpu.iter().any(|o| o.out <= a && z <= o.back) {
+                        b.handlers.push((a, z, n.clone()));
+                        b.handler_events.push(*hs);
+                    }
                 }
             }
         }
@@ -168,7 +179,9 @@ impl Kernel {
 
 /// Hardware counters for one operation next to what is typical for its piece (learned from non-slow ones).
 pub struct Hw { pub misses: f64, pub typ_misses: f64, pub instr: f64, pub typ_instr: f64, pub cpt: f64, pub typ_cpt: f64,
-    pub kcycles: f64, pub typ_kcycles: f64, pub cycles: f64, pub typ_cycles: f64, pub known: bool }
+    pub kcycles: f64, pub typ_kcycles: f64, pub cycles: f64, pub typ_cycles: f64,
+    /// The operation's duration, to turn traced handler time into cycles.
+    pub dur_ns: f64, pub known: bool }
 
 /// The verdict for one slow operation: (evidence, cause). Every accusation names its event.
 /// `excess` is how much longer than normal it took; `child` is the slowest child's (name, excess).
@@ -182,35 +195,47 @@ pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: 
     if b.kernel_ns * 2 >= excess {
         let (off, irq, soft) = (b.off_ns(), b.irq_ns(), b.softirq_ns());
         if off >= irq && off >= soft {
-            let w = b.off_cpu.iter().max_by_key(|x| x.back - x.out).unwrap();
+            let (i, w) = b.off_cpu.iter().enumerate().max_by_key(|(_, x)| x.back - x.out).unwrap();
             let mut idle = w.idle.as_ref().map_or(String::new(), |(st, x)| format!(",idle={st},exit_ns={x}"));
             if let Some(r) = w.runnable { idle += &format!(",runnable_ns={r}"); }
-            return (format!("ev={},next={},ns={off}{idle}", w.out, w.who), "off_cpu");
+            return (format!("ev={},next={},ns={off}{idle}", b.off_events[i], w.who), "off_cpu");
         }
         let soft_side = soft > irq;
-        let h = b.handlers.iter().filter(|h| h.2.starts_with("softirq:") == soft_side).max_by_key(|x| x.1 - x.0).unwrap();
-        return (format!("ev={},name={},ns={}", h.0, h.2, if soft_side { soft } else { irq }), if soft_side { "softirq" } else { "interrupt" });
+        let (i, h) = b.handlers.iter().enumerate().filter(|(_, h)| h.2.starts_with("softirq:") == soft_side).max_by_key(|(_, x)| x.1 - x.0).unwrap();
+        return (format!("ev={},name={},ns={}", b.handler_events[i], h.2, if soft_side { soft } else { irq }), if soft_side { "softirq" } else { "interrupt" });
     }
-    if let Some(t) = b.faults.first() { return (format!("ev={t},count={}", b.faults.len()), "page_fault"); }
-    // No kernel event: ask the CPU's own counters, if they were on.
-    if let Some(h) = hw.filter(|h| h.known) {
-        // the extra cycles were spent in kernel mode, yet no tracepoint fired: NMIs, irq_work, and the like
+    // The thread's counters stop while it is off the CPU, so they only describe operations that stayed on it.
+    let hw = hw.filter(|h| h.known && b.off_cpu.is_empty());
+    let faults = b.faults.first().map(|t| (format!("ev={t},count={}", b.faults.len()), "page_fault"));
+    // Without counters, a page fault is the only lead left.
+    if hw.is_none() { if let Some(f) = faults { return f; } }
+    if let Some(h) = hw {
+        // Extra cycles spent in kernel mode, minus what the traced handlers account for.
         let extra = h.cycles - h.typ_cycles;
-        if extra > 0.0 && h.kcycles - h.typ_kcycles >= 0.5 * extra {
+        let traced = (b.irq_ns() + b.softirq_ns()) as f64 * h.cycles / h.dur_ns.max(1.0);
+        let kernel_extra = h.kcycles - h.typ_kcycles - traced;
+        if extra > 0.0 && kernel_extra >= 0.5 * extra {
+            // a page fault is kernel time with an event; with none, no tracepoint fired (NMIs, irq_work...)
+            if let Some(f) = faults { return (format!("{},kernel_cycles={kernel_extra:.0}", f.0), f.1); }
             return (format!("ev=pmu,kernel_cycles={:.0},typical={:.0},extra_cycles={extra:.0}", h.kcycles, h.typ_kcycles), "hidden_kernel");
         }
+        // Blame whichever explains more of the extra cycles. Extra instructions are costed at the piece's
+        // typical cycles per instruction; cache misses are only blamed when the work did not grow enough.
+        let more_work = h.instr >= 2.0 * h.typ_instr;
+        let instr_cycles = (h.instr - h.typ_instr).max(0.0) * h.typ_cycles / h.typ_instr.max(1.0);
+        let work_ev = || (format!("ev=pmu,instructions={:.0},typical={:.0}", h.instr, h.typ_instr), "more_work");
+        if more_work && instr_cycles >= 0.5 * extra { return work_ev(); }
         if h.misses >= 20.0 && h.misses >= 4.0 * h.typ_misses + 10.0 {
             return (format!("ev=pmu,llc_misses={:.0},typical={:.1}", h.misses, h.typ_misses), "cache_miss");
         }
-        if h.instr >= 2.0 * h.typ_instr {
-            return (format!("ev=pmu,instructions={:.0},typical={:.0}", h.instr, h.typ_instr), "more_work");
-        }
+        if more_work { return work_ev(); }
         if h.cpt <= 0.8 * h.typ_cpt {
             return (format!("ev=pmu,cycles_per_tsc={:.2},typical={:.2}", h.cpt, h.typ_cpt), "slow_clock");
         }
     }
+    if let Some(f) = faults { return f; }
     // Still unexplained: keep whatever the counters saw, so the cause can be found later.
-    if let Some(h) = hw.filter(|h| h.known) {
+    if let Some(h) = hw {
         return (format!("pmu,cycles_per_tsc={:.2}/{:.2},instructions={:.0}/{:.0},llc_misses={:.0}/{:.1}", h.cpt, h.typ_cpt, h.instr, h.typ_instr, h.misses, h.typ_misses), "unexplained");
     }
     ("-".into(), "unexplained")
@@ -277,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn evidence_names_the_real_event_time_not_the_clipped_one() {
+        let mut k = Kernel::default();
+        k.event(2, 100, Event::Enter("timer".into())); // starts before the operation
+        k.event(2, 900, Event::Exit);
+        let b = k.explain(7, &[2], 500, 1000);
+        assert_eq!(b.handlers[0].0, 500, "duration is clipped to the operation");
+        assert!(verdict(&b, 300, None, None, None).0.starts_with("ev=100,"), "evidence names when the event happened");
+    }
+
+    #[test]
     fn handler_while_off_cpu_is_not_ours() {
         let mut k = Kernel::default();
         k.event(2, 100, sw(7, 9, "thief"));
@@ -294,13 +329,33 @@ mod tests {
     fn hardware_verdicts() {
         let b = Breakdown::default();
         let h = |mis: f64, ins: f64, cpt: f64| Hw { misses: mis, typ_misses: 1.0, instr: ins, typ_instr: 1000.0, cpt, typ_cpt: 1.2,
-            kcycles: 0.0, typ_kcycles: 0.0, cycles: 2000.0, typ_cycles: 1500.0, known: true };
+            kcycles: 0.0, typ_kcycles: 0.0, cycles: 2000.0, typ_cycles: 1500.0, dur_ns: 1000.0, known: true };
         assert_eq!(verdict(&b, 900, None, None, Some(&h(300.0, 1000.0, 1.2))).1, "cache_miss");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 50000.0, 1.2))).1, "more_work");
+        // a few cache misses next to 50x the instructions: the work explains the delay
+        assert_eq!(verdict(&b, 900, None, None, Some(&h(30.0, 50000.0, 1.2))).1, "more_work");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 0.6))).1, "slow_clock");
         assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 1.2))).1, "unexplained");
         assert_eq!(verdict(&b, 900, None, None, Some(&Hw { known: false, ..h(300.0, 1000.0, 1.2) })).1, "unexplained");
         assert_eq!(verdict(&b, 900, None, None, Some(&Hw { kcycles: 400.0, ..h(1.0, 1000.0, 1.2) })).1, "hidden_kernel");
+        // kernel cycles that traced handlers already explain are not "hidden"
+        let mut k = Kernel::default();
+        k.event(2, 0, Event::Enter("timer".into()));
+        k.event(2, 400, Event::Exit);
+        let traced = k.explain(7, &[2], 0, 1000);
+        assert_ne!(verdict(&traced, 900, None, None, Some(&Hw { kcycles: 400.0, ..h(1.0, 1000.0, 1.2) })).1, "hidden_kernel");
+        // a single page fault does not beat a clear counter signal when the kernel time does not explain the delay
+        let mut k = Kernel::default();
+        k.event(2, 500, Event::PageFault { tid: 7 });
+        let fault = k.explain(7, &[2], 0, 1000);
+        assert_eq!(verdict(&fault, 900, None, None, Some(&h(300.0, 1000.0, 1.2))).1, "cache_miss");
+        assert_eq!(verdict(&fault, 900, None, None, None).1, "page_fault");
+        // counters are ignored when the thread left the CPU during the operation
+        let mut k = Kernel::default();
+        k.event(2, 100, Event::Switch { prev: 7, next: 9, next_comm: "x".into() });
+        k.event(2, 150, Event::Switch { prev: 9, next: 7, next_comm: "y".into() });
+        let off = k.explain(7, &[2], 0, 1000);
+        assert_eq!(verdict(&off, 900, None, None, Some(&h(1.0, 1000.0, 0.3))).1, "unexplained");
     }
 
     #[test]

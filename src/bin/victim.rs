@@ -31,17 +31,28 @@ impl Mem {
 
 fn attach_or_die() { assert!(probe::wait_attached(Duration::from_secs(5)), "the parasite never attached"); }
 
-fn plain(n: u64, key: &mut impl Write, mode: char) {
+/// Runs the plain loop and returns (first start, last end) of the measured operations, in TSC.
+fn plain(n: u64, key: &mut impl Write, mode: char) -> (u64, u64) {
     let m = Mem::new();
     attach_or_die();
+    // In 'a' (a thief preempts) the operations are long (~6 us), so the time spent between pieces, writing
+    // each ticket, is under 1%: every preemption inside the window then lands inside some piece, which
+    // is what lets the verifier count every burst in the window as one the parasite must find.
+    let rounds = if mode == 'a' { 5000 } else { 150 };
+    // the window starts after the parasite's documented warm-up (10,000 operations)
+    let (mut first, mut last) = (clock::start(), 0);
     for i in 0..n {
+        if i == 10_000 { first = clock::start(); }
         let sabotage = i % 1000 == 999 && matches!(mode, 'b' | 'c');
         if sabotage && mode == 'b' { m.give_back(); } // before the mark: the fault happens inside the piece
         let p = piece!("op");
-        spin_work(if sabotage && mode == 'c' { 7500 } else { 150 }, i);
+        spin_work(if sabotage && mode == 'c' { 7500 } else { rounds }, i);
         m.touch();
-        if sabotage { writeln!(key, "{} {}", p.start_tsc(), if mode == 'b' { "page_fault" } else { "own_code" }).unwrap(); }
+        if sabotage { writeln!(key, "{} {}", p.start_tsc(), if mode == 'b' { "page_fault" } else { "own_work" }).unwrap(); }
+        drop(p);
+        last = clock::end().0;
     }
+    (first, last)
 }
 
 fn main() {
@@ -50,8 +61,20 @@ fn main() {
     let mut key = std::io::BufWriter::new(std::fs::File::create(&v[4]).unwrap());
     pin_to_core(core);
     match sc {
-        'a' | 'b' | 'c' | 'd' => plain(n, &mut key, sc),
-        'i' | 'n' => plain(n, &mut key, 'd'),
+        'a' | 'b' | 'c' | 'd' => { let (s, e) = plain(n, &mut key, sc); writeln!(key, "window {s} {e}").unwrap(); }
+        'p' => {
+            // The verifier kills the parasite mid-run. The program must carry on normally, and once the
+            // lease runs out and its ring fills, stop writing to it.
+            attach_or_die();
+            let t0 = std::time::Instant::now();
+            let mut i = 0u64;
+            while t0.elapsed() < Duration::from_secs(3) {
+                for _ in 0..1000 { let _p = piece!("op"); spin_work(150, i); i += 1; }
+            }
+            writeln!(key, "still_attached {}", probe::attached_now() as u8).unwrap();
+            writeln!(key, "operations {i}").unwrap();
+        }
+        'i' | 'n' => { plain(n, &mut key, 'd'); }
         'o' => {
             // 1 in 1,000 operations blocks for 1 ms inside the piece: the core goes idle, then must wake up
             attach_or_die();
@@ -63,9 +86,10 @@ fn main() {
             }
         }
         'e' => {
-            let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'd') });
-            plain(n, &mut std::io::sink(), 'd');
-            t.join().unwrap();
+            let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'a') });
+            plain(n, &mut std::io::sink(), 'a');
+            let (s, e) = t.join().unwrap();
+            writeln!(key, "window {s} {e}").unwrap();
         }
         'g' => {
             let m = Mem::new();

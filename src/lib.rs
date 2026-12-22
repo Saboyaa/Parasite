@@ -23,10 +23,22 @@ pub fn now() -> u64 {
     t.s as u64 * 1_000_000_000 + t.ns as u64
 }
 
+/// Pin the calling thread to core `n` (any core number up to 1023).
 pub fn pin_to_core(n: u32) {
-    let m = 1u64 << n;
-    // SAFETY: 8-byte mask, valid for the duration of the call
-    assert_eq!(unsafe { sched_setaffinity(0, 8, &m) }, 0, "could not pin to core {n}");
+    assert!(n < 1024, "core {n} is out of range");
+    let mut mask = [0u64; 16];
+    mask[(n / 64) as usize] = 1 << (n % 64);
+    // SAFETY: a 128-byte cpu_set_t, valid for the duration of the call
+    assert_eq!(unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) }, 0, "could not pin to core {n}");
+}
+
+/// Cores the calling thread may run on.
+pub fn allowed_cores() -> Vec<u32> {
+    extern "C" { fn sched_getaffinity(pid: i32, n: usize, mask: *mut u64) -> i32; }
+    let mut mask = [0u64; 16];
+    // SAFETY: a 128-byte buffer for the kernel to fill
+    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } != 0 { return vec![]; }
+    (0..1024u32).filter(|c| mask[(*c / 64) as usize] & (1 << (c % 64)) != 0).collect()
 }
 
 /// Busy work the compiler cannot remove.
@@ -78,36 +90,96 @@ struct Header {
     written: CacheLine<AtomicU64>,
     read: CacheLine<AtomicU64>,
     dropped: CacheLine<AtomicU64>,
+    /// The parasite's lease, as a TSC value. It renews it while alive; a producer that finds the
+    /// ring full after the lease expired detaches itself, so a crashed parasite costs nothing.
+    lease_until: CacheLine<AtomicU64>,
+}
+
+const HEADER: usize = std::mem::size_of::<Header>();
+/// Largest ring a reader accepts from a file (it does not trust the header blindly).
+const MAX_RING_SLOTS: u64 = 1 << 24;
+
+extern "C" {
+    fn munmap(a: *mut u8, n: usize) -> i32;
+    fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
 }
 
 /// Single-producer single-consumer ring in /dev/shm. When full it drops and counts; it never waits.
-pub struct Ring { hdr: *const Header, slots: *mut Ticket, local_read: u64, cap: u64, written: std::cell::Cell<u64>, seen_read: std::cell::Cell<u64> }
+pub struct Ring {
+    base: *mut u8,
+    len: usize,
+    hdr: *const Header,
+    slots: *mut Ticket,
+    local_read: u64,
+    /// Capacity validated at open/create; the header's copy is never trusted again.
+    cap: u64,
+    written: std::cell::Cell<u64>,
+    seen_read: std::cell::Cell<u64>,
+    /// Tickets the reader skipped because the producer lapped it (only possible with a misbehaving peer).
+    pub overrun: u64,
+}
 // SAFETY: one thread only produces and one process only consumes; ordering comes from the atomics
 unsafe impl Send for Ring {}
 
 impl Ring {
-    fn map(path: &str, create: bool, cap: u64) -> std::io::Result<Ring> {
+    fn map_file(f: &std::fs::File, len: usize) -> std::io::Result<*mut u8> {
         use std::os::fd::AsRawFd;
-        let size = std::mem::size_of::<Header>() as u64 + cap * std::mem::size_of::<Ticket>() as u64;
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(create).open(path)?;
-        if create { f.set_len(size)?; }
-        let size = f.metadata()?.len() as usize;
-        if size < std::mem::size_of::<Header>() { return Err(std::io::Error::other("ring file too small")); }
-        // SAFETY: file opened read-write, mapped with its own size
-        let p = unsafe { mmap(std::ptr::null_mut(), size, 3, 1, f.as_raw_fd(), 0) };
-        if p as isize == -1 { return Err(std::io::Error::last_os_error()); }
-        let hdr = p as *const Header;
-        // SAFETY: the region starts with the header and the slots follow it
-        unsafe {
-            if create { std::ptr::addr_of!((*hdr).cap).cast_mut().write(cap) }
-            let cap = (*hdr).cap;
-            let w = (*hdr).written.0.load(Acquire);
-            Ok(Ring { hdr, slots: p.add(std::mem::size_of::<Header>()) as *mut Ticket, local_read: 0, cap, written: std::cell::Cell::new(w), seen_read: std::cell::Cell::new(w) })
-        }
+        // SAFETY: file opened read-write; mapping exactly its length
+        let p = unsafe { mmap(std::ptr::null_mut(), len, 3, 1, f.as_raw_fd(), 0) };
+        if p as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(p) }
     }
-    pub fn create(path: &str, cap: u64) -> std::io::Result<Ring> { Ring::map(path, true, cap) }
-    pub fn open(path: &str) -> std::io::Result<Ring> { Ring::map(path, false, 0) }
-    // SAFETY: the header is valid while the mapping exists, and it is never unmapped
+
+    fn from_mapping(base: *mut u8, len: usize, cap: u64) -> Ring {
+        let hdr = base as *const Header;
+        // SAFETY: the caller checked len >= HEADER + cap * 48; slots follow the header
+        let w = unsafe { (*hdr).written.0.load(Acquire) };
+        Ring { base, len, hdr, slots: unsafe { base.add(HEADER) } as *mut Ticket, local_read: 0, cap,
+            written: std::cell::Cell::new(w), seen_read: std::cell::Cell::new(w), overrun: 0 }
+    }
+
+    /// Create a ring file that must not exist yet (no symlinks followed), owner-only, with all of its
+    /// pages allocated and touched now: a full /dev/shm or memory limit fails here, never later as a
+    /// SIGBUS in the producer's hot path. `cap` must be a power of two.
+    pub fn create(path: &str, cap: u64) -> std::io::Result<Ring> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        if !cap.is_power_of_two() || cap > MAX_RING_SLOTS { return Err(std::io::Error::other("ring capacity must be a power of two")); }
+        let len = HEADER + cap as usize * std::mem::size_of::<Ticket>();
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+            .custom_flags(0o400000 /* O_NOFOLLOW */).open(path)?;
+        // SAFETY: valid fd; reserves the file's blocks
+        let rc = unsafe { posix_fallocate(f.as_raw_fd(), 0, len as i64) };
+        if rc != 0 { let _ = std::fs::remove_file(path); return Err(std::io::Error::from_raw_os_error(rc)); }
+        let base = Self::map_file(&f, len).inspect_err(|_| { let _ = std::fs::remove_file(path); })?;
+        // Touch every page so it is resident and charged now.
+        for off in (0..len).step_by(4096) {
+            // SAFETY: off < len, inside the mapping
+            unsafe { base.add(off).write_volatile(0) };
+        }
+        // SAFETY: the mapping starts with a zeroed header
+        unsafe { std::ptr::addr_of!((*(base as *const Header)).cap).cast_mut().write(cap) };
+        Ok(Self::from_mapping(base, len, cap))
+    }
+
+    /// Open an existing ring for reading. Its size and capacity are validated: a short, corrupt or
+    /// hostile file is rejected instead of being read out of bounds.
+    pub fn open(path: &str) -> std::io::Result<Ring> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o400000).open(path)?;
+        let len = f.metadata()?.len() as usize;
+        if len < HEADER { return Err(std::io::Error::other("ring file too small")); }
+        let base = Self::map_file(&f, len)?;
+        // SAFETY: len >= HEADER
+        let cap = unsafe { (*(base as *const Header)).cap };
+        let fits = cap.is_power_of_two() && cap <= MAX_RING_SLOTS && HEADER + cap as usize * std::mem::size_of::<Ticket>() <= len;
+        if !fits {
+            // SAFETY: unmapping what was just mapped
+            unsafe { munmap(base, len) };
+            return Err(std::io::Error::other("ring file has an invalid capacity"));
+        }
+        Ok(Self::from_mapping(base, len, cap))
+    }
+
+    // SAFETY: the header is valid while the mapping exists, and it is only unmapped on drop
     fn h(&self) -> &Header { unsafe { &*self.hdr } }
 
     /// Producer side. Only the owning thread calls this.
@@ -118,47 +190,65 @@ impl Ring {
         let h = self.h();
         if h.attached.load(Relaxed) == 0 { return; }
         let w = self.written.get();
-        if w - self.seen_read.get() >= self.cap {
+        if w.wrapping_sub(self.seen_read.get()) >= self.cap {
             self.seen_read.set(h.read.0.load(Acquire));
-            if w - self.seen_read.get() >= self.cap { h.dropped.0.fetch_add(1, Relaxed); return; }
+            if w.wrapping_sub(self.seen_read.get()) >= self.cap {
+                h.dropped.0.fetch_add(1, Relaxed);
+                // Full: is anyone still reading? A dead parasite's lease runs out; stop writing.
+                if clock::start() > h.lease_until.0.load(Relaxed) { h.attached.store(0, Relaxed); }
+                return;
+            }
         }
-        // SAFETY: slot w % cap is free: the consumer has read everything before it
-        unsafe { self.slots.add((w % self.cap) as usize).write(t) };
+        // SAFETY: slot w & (cap - 1) is free: the consumer has read everything before it
+        unsafe { self.slots.add((w & (self.cap - 1)) as usize).write(t) };
         self.written.set(w + 1);
         h.written.0.store(w + 1, Release);
     }
     /// Consumer: start reading from now on, and tell the producer to write.
-    pub fn attach(&mut self) {
+    pub fn attach(&mut self, lease_until: u64) {
         // SAFETY: as in h(); a local reference so local_read can be assigned
         let h = unsafe { &*self.hdr };
+        h.lease_until.0.store(lease_until, Relaxed);
         let w = h.written.0.load(Acquire);
         h.read.0.store(w, Release);
         self.local_read = w;
         h.attached.store(1, Release);
     }
+    /// Consumer: extend the lease (a TSC value).
+    pub fn renew(&self, lease_until: u64) { self.h().lease_until.0.store(lease_until, Relaxed) }
     pub fn detach(&self) { self.h().attached.store(0, Release) }
     pub fn is_attached(&self) -> bool { self.h().attached.load(Acquire) == 1 }
     /// Consumer side. Returns how many tickets it read.
     pub fn drain(&mut self, mut f: impl FnMut(Ticket)) -> u64 {
         // SAFETY: as in h(); copied to a local so `f` may borrow freely
         let h = unsafe { &*self.hdr };
-        let (cap, slots, mut r) = (h.cap, self.slots, self.local_read);
+        let (cap, slots) = (self.cap, self.slots);
         let w = h.written.0.load(Acquire);
+        let mut r = self.local_read;
+        if w < r { self.local_read = w; return 0; } // went backwards: not a well-behaved producer
+        if w - r > cap { self.overrun += w - r - cap; r = w - cap; }
+        let start = r;
         while r < w {
-            // SAFETY: slot published by the producer's Release; it is not rewritten before our Release
-            f(unsafe { slots.add((r % cap) as usize).read() });
+            // SAFETY: index masked to cap; slot published by the producer's Release
+            f(unsafe { slots.add((r & (cap - 1)) as usize).read() });
             r += 1;
         }
         h.read.0.store(w, Release);
-        let n = w - self.local_read;
         self.local_read = w;
-        n
+        w - start
     }
     pub fn set_tid(&self, tid: u32) { self.h().tid.store(tid, Release) }
     pub fn tid(&self) -> u32 { self.h().tid.load(Acquire) }
     pub fn set_mark_cost(&self, c: u64) { self.h().mark_cost.store(c, Release) }
     pub fn mark_cost(&self) -> u64 { self.h().mark_cost.load(Acquire) }
     pub fn dropped(&self) -> u64 { self.h().dropped.0.load(Relaxed) }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // SAFETY: base/len are the mapping made in create/open, unmapped once
+        unsafe { munmap(self.base, self.len) };
+    }
 }
 
 /// Fixed-size histogram: power-of-two ranges, each split in 64 buckets (about 1.6% resolution).

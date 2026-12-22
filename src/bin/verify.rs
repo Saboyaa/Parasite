@@ -9,12 +9,12 @@ const KERNEL_CAUSES: [&str; 5] = ["off_cpu", "page_fault", "interrupt", "softirq
 fn bin(n: &str) -> String { format!("{}/{n}", std::env::current_exe().unwrap().parent().unwrap().display()) }
 
 /// One "## slow" line of the report.
-struct Slow { start: u64, end: u64, _tid: u32, piece: String, cpu: u32, ev: String, cause: String }
+struct Slow { start: u64, end: u64, tid: u32, piece: String, cpu: u32, ev: String, cause: String }
 
 fn slow_lines(rep: &str) -> Vec<Slow> {
     rep.lines().skip_while(|l| !l.starts_with("## slow")).skip(1).map(|l| {
         let c: Vec<&str> = l.split(' ').collect();
-        Slow { start: c[0].parse().unwrap(), end: c[1].parse().unwrap(), _tid: c[2].parse().unwrap(), piece: c[3].into(), cpu: c[4].parse().unwrap(),
+        Slow { start: c[0].parse().unwrap(), end: c[1].parse().unwrap(), tid: c[2].parse().unwrap(), piece: c[3].into(), cpu: c[4].parse().unwrap(),
             ev: c[c.len() - 2].into(), cause: c[c.len() - 1].into() }
     }).collect()
 }
@@ -27,32 +27,175 @@ fn header(rep: &str, k: &str) -> u64 { rep.lines().next().unwrap_or("").split(' 
 fn key_lines(p: &str) -> Vec<(u64, String)> {
     std::fs::read_to_string(p).unwrap_or_default().lines().filter_map(|l| { let (a, b) = l.split_once(' ')?; Some((a.parse().ok()?, b.to_string())) }).collect()
 }
+/// The victim's measured window ("window <first start> <last end>", TSC), if it wrote one.
+fn window(p: &str) -> Option<(u64, u64)> {
+    std::fs::read_to_string(p).ok()?.lines().find_map(|l| {
+        let mut w = l.strip_prefix("window ")?.split(' ');
+        Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The oracle: `perf record`, an implementation independent of the parasite's, records the same
+// kernel tracepoints during the run. Every accusation that names a kernel event must match one
+// perf saw, at the same timestamp, and off-CPU durations are recomputed from perf's switches.
+// ---------------------------------------------------------------------------------------------
+
+const ORACLE_EVENTS: &str = "sched:sched_switch,exceptions:page_fault_user,irq:irq_handler_entry,irq:softirq_entry,\
+irq_vectors:local_timer_entry,irq_vectors:call_function_entry,irq_vectors:call_function_single_entry,irq_vectors:reschedule_entry";
+/// Same event, two perf sessions: each stamps it on its own, so under load the second one can be a
+/// couple of microseconds later (measured: up to ~2.5 us). A made-up time lands this close to a real
+/// event of the same name by chance about 1% of the time (timer ticks are 1 ms apart).
+const MATCH_NS: u64 = 5_000;
+
+#[derive(Default)]
+struct Oracle {
+    /// (time, cpu, prev tid, next tid)
+    switches: Vec<(u64, u32, u32, u32)>,
+    /// (time, tid)
+    faults: Vec<(u64, u32)>,
+    /// (time, cpu, name as the parasite writes it)
+    entries: Vec<(u64, u32, String)>,
+}
+
+/// `k=value` from a perf trace line; perf writes some fields in brackets, as in `[action=NET_RX]`.
+fn field<'a>(trace: &'a str, k: &str) -> Option<&'a str> {
+    trace.split_whitespace().find_map(|w| w.trim_start_matches('[').strip_prefix(k).map(|v| v.trim_end_matches(']')))
+}
+
+fn read_oracle(data: &str) -> Oracle {
+    let out = Command::new("perf").args(["script", "-i", data, "-F", "tid,cpu,time,event,trace", "--ns"])
+        .stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut o = Oracle::default();
+    for line in out.lines() {
+        // "  tid [cpu] secs.nanos: event: trace"
+        let mut it = line.trim_start().splitn(2, ' ');
+        let Some(tid) = it.next().and_then(|t| t.parse::<u32>().ok()) else { continue };
+        let rest = it.next().unwrap_or("").trim_start();
+        let Some((cpu, rest)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else { continue };
+        let Ok(cpu) = cpu.parse::<u32>() else { continue };
+        let Some((time, rest)) = rest.trim_start().split_once(": ") else { continue };
+        let Some((secs, ns)) = time.split_once('.') else { continue };
+        let Some(t) = secs.parse::<u64>().ok().zip(format!("{ns:0<9}")[..9].parse::<u64>().ok()).map(|(s, n)| s * 1_000_000_000 + n) else { continue };
+        let (event, trace) = rest.split_once(": ").unwrap_or((rest.trim_end_matches(':'), ""));
+        match event.trim() {
+            "sched:sched_switch" => {
+                if let (Some(p), Some(n)) = (field(trace, "prev_pid=").and_then(|x| x.parse().ok()), field(trace, "next_pid=").and_then(|x| x.parse().ok())) {
+                    o.switches.push((t, cpu, p, n));
+                }
+            }
+            "exceptions:page_fault_user" => o.faults.push((t, tid)),
+            "irq:irq_handler_entry" => o.entries.push((t, cpu, format!("irq:{}", parasite::field(field(trace, "name=").unwrap_or("?"))))),
+            "irq:softirq_entry" => o.entries.push((t, cpu, format!("softirq:{}", field(trace, "action=").unwrap_or("?")))),
+            e if e.starts_with("irq_vectors:") => {
+                let n = e.trim_start_matches("irq_vectors:").trim_end_matches("_entry");
+                o.entries.push((t, cpu, if n == "local_timer" { "timer".into() } else { n.into() }));
+            }
+            _ => {}
+        }
+    }
+    for v in [&mut o.faults] { v.sort(); }
+    o.switches.sort();
+    o.entries.sort_by_key(|e| e.0);
+    o
+}
+
+impl Oracle {
+    fn has_entry(&self, t: u64, name: &str) -> bool {
+        let i = self.entries.partition_point(|e| e.0 + MATCH_NS < t);
+        self.entries[i..].iter().take_while(|e| e.0 <= t + MATCH_NS).any(|e| e.2 == name)
+    }
+    fn has_switch_out(&self, t: u64, tid: u32) -> bool {
+        let i = self.switches.partition_point(|e| e.0 + MATCH_NS < t);
+        self.switches[i..].iter().take_while(|e| e.0 <= t + MATCH_NS).any(|e| e.2 == tid)
+    }
+    fn has_fault(&self, t: u64, tid: u32) -> bool {
+        let i = self.faults.partition_point(|e| e.0 + MATCH_NS < t);
+        self.faults[i..].iter().take_while(|e| e.0 <= t + MATCH_NS).any(|e| e.1 == tid)
+    }
+    /// Time `tid` spent switched out inside [s, e], from perf's own switch events.
+    fn off_ns(&self, tid: u32, s: u64, e: u64) -> u64 {
+        let (mut out, mut total) = (None::<u64>, 0u64);
+        let lo = self.switches.partition_point(|x| x.0 + 1_000_000_000 < s);
+        for &(t, _, p, n) in &self.switches[lo..] {
+            if t > e { break; }
+            if p == tid { out = Some(t); }
+            if n == tid { if let Some(o) = out.take() { total += t.min(e).saturating_sub(o.max(s)); } }
+        }
+        total
+    }
+}
+
+/// Checks every kernel accusation against the oracle: (checked, contradicted, unverifiable).
+fn check_with_oracle(o: &Oracle, slow: &[Slow], clk: &Clock) -> (usize, usize, usize, Vec<String>) {
+    let (mut checked, mut wrong, mut unverifiable, mut examples) = (0, 0, 0, vec![]);
+    for s in slow {
+        let ev: HashMap<&str, &str> = s.ev.split(',').filter_map(|kv| kv.split_once('=')).collect();
+        let Some(t) = ev.get("ev").and_then(|x| x.parse::<u64>().ok()) else { continue };
+        let ok = match s.cause.as_str() {
+            "off_cpu" => {
+                let (a, z) = (clk.to_ns(s.start), clk.to_ns(s.end));
+                let claimed = ev.get("ns").and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                Some(o.has_switch_out(t, s.tid) && claimed.abs_diff(o.off_ns(s.tid, a, z)) <= 2_000)
+            }
+            "page_fault" => Some(o.has_fault(t, s.tid)),
+            "interrupt" | "softirq" => {
+                let name = ev.get("name").copied().unwrap_or("?");
+                let known = name == "timer" || name.starts_with("irq:") || name.starts_with("softirq:") || ["call_function", "call_function_single", "reschedule"].contains(&name);
+                known.then(|| o.has_entry(t, name))
+            }
+            _ => None,
+        };
+        match ok {
+            Some(true) => checked += 1,
+            Some(false) => { checked += 1; wrong += 1; if examples.len() < 3 { examples.push(format!("{} {}", s.cause, s.ev)); } }
+            None => unverifiable += 1,
+        }
+    }
+    (checked, wrong, unverifiable, examples)
+}
+
 fn thief_bursts(p: &str) -> Vec<(u64, u64)> {
     std::fs::read_to_string(p).unwrap().lines().map(|l| { let (a, b) = l.split_once(' ').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect()
 }
 fn pct(x: f64) -> String { if x.is_nan() { "-".into() } else { format!("{:.0}%", x * 100.0) } }
 
 /// Runs one scenario and returns the report text plus the thief's bursts (if any).
-fn run(sc: &str, ops: &str, fake: bool, live: bool, dir: &str, thief_core: Option<u32>) -> (String, Vec<(u64, u64)>, String) {
+fn run(sc: &str, ops: &str, fake: bool, live: bool, dir: &str, thief_core: Option<u32>) -> (String, Vec<(u64, u64)>, String, Option<Oracle>) {
     let (key, rep, th) = (format!("{dir}/key-{sc}"), format!("{dir}/report-{sc}"), format!("{dir}/thief-{sc}"));
+    let watched = if matches!(sc, "e" | "h") { format!("{VICTIM_CORE},{}", VICTIM_CORE + 1) } else { VICTIM_CORE.to_string() };
+    let perf_data = format!("{dir}/perf-{sc}.data");
+    let mut perf = (live && sc != "p").then(|| Command::new("perf").args(["record", "-q", "-a", "-C", &watched, "-o", &perf_data, "-e", ORACLE_EVENTS])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("perf record (the oracle) must run"));
+    if perf.is_some() { std::thread::sleep(std::time::Duration::from_millis(300)); }
     let mut victim = Command::new(bin("victim"));
     victim.args([sc, ops, &VICTIM_CORE.to_string(), &key]);
     if matches!(sc, "l" | "m" | "n") { victim.env("PARASITE_HW", "1"); }
     let mut victim = victim.spawn().unwrap();
-    let cores = if matches!(sc, "e" | "h") { format!("{VICTIM_CORE},{}", VICTIM_CORE + 1) } else { VICTIM_CORE.to_string() };
     let mut p = Command::new(bin("parasite"));
-    p.args(["record", "--pid", &victim.id().to_string(), "--cores", &cores, "--core", PARASITE_CORE, "--until-exit", "--out", &rep]);
+    p.args(["record", "--pid", &victim.id().to_string(), "--cores", &watched, "--core", PARASITE_CORE, "--until-exit", "--out", &rep]);
     if fake { p.arg("--fake"); }
     if !live { p.arg("--no-kernel"); }
     let mut p = p.spawn().unwrap();
+    if sc == "p" {
+        // kill the parasite without warning, mid-run
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = p.kill();
+    }
     let tool = match sc { "i" => "flood", "n" => "clocker", _ => "thief" };
     let mut t = thief_core.map(|c| Command::new("taskset").args(["-c", &c.to_string(), &bin(tool), "900", &th]).stdout(Stdio::null()).spawn().unwrap());
     let ok = victim.wait().unwrap().success();
-    let pok = p.wait().unwrap().success();
+    let pok = p.wait().unwrap().success() || sc == "p";
     if let Some(t) = t.as_mut() { t.wait().unwrap(); }
+    let oracle = perf.as_mut().map(|perf| {
+        let _ = Command::new("kill").args(["-INT", &perf.id().to_string()]).status();
+        let _ = perf.wait();
+        read_oracle(&perf_data)
+    });
+    if std::env::var_os("KEEP").is_none() { let _ = std::fs::remove_file(&perf_data); }
     assert!(ok && pok, "scenario {sc}: victim or parasite failed");
     let bursts = thief_core.map(|_| thief_bursts(&th)).unwrap_or_default();
-    (std::fs::read_to_string(&rep).unwrap(), bursts, key)
+    (std::fs::read_to_string(&rep).unwrap_or_default(), bursts, key, oracle)
 }
 
 fn main() {
@@ -60,7 +203,7 @@ fn main() {
     let fake = args.iter().any(|a| a == "--fake");
     let live = !args.iter().any(|a| a == "--no-kernel");
     let mut chosen: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(|s| s.as_str()).collect();
-    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m", "n", "o"]; }
+    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]; }
     let clk = Clock::open().expect("clock");
     let dir = std::env::temp_dir().join(format!("parasite-verify-{}", std::process::id())).display().to_string();
     std::fs::create_dir_all(&dir).unwrap();
@@ -84,10 +227,21 @@ fn main() {
             continue;
         }
         let thief_core = match sc { "a" => Some(VICTIM_CORE), "e" | "i" => Some(VICTIM_CORE + 1), "n" => Some(5), _ => None };
-        let ops = match sc { "a" | "e" => "4000000", _ => "2000000" };
-        let (rep, bursts, keyf) = run(sc, ops, fake, live, &dir, thief_core);
+        // A and E use long operations (see victim.rs), so fewer of them
+        let ops = match sc { "a" | "e" => "200000", _ => "2000000" };
+        let (rep, bursts, keyf, oracle) = run(sc, ops, fake, live, &dir, thief_core);
         let lost = header(&rep, "dropped") + header(&rep, "kernel_events_lost") + header(&rep, "slow_discarded");
         let slow = slow_lines(&rep);
+        // Every kernel accusation in this scenario must match an event perf recorded independently.
+        if let Some(o) = &oracle {
+            let (checked, wrong, unverifiable, examples) = check_with_oracle(o, &slow, &clk);
+            println!("    oracle (perf): {checked} accusations checked, {wrong} contradicted, {unverifiable} not checkable{}",
+                if examples.is_empty() { String::new() } else { format!("; e.g. {}", examples.join(" | ")) });
+            row(sc, "evidence matches perf's own events", checked, 1.0 - wrong as f64 / checked.max(1) as f64, f64::NAN, 0,
+                // pilot runs: the real parasite 0-1.1% (long timer interrupts whose second perf stamp lags
+                // past MATCH_NS), the lying fake 97%; the bound sits between with a wide margin
+                checked > 0 && wrong * 50 <= checked);
+        }
         // An accusation needs evidence: blaming the kernel without its event, or blaming the code at all, is unproven.
         let unproven = slow.iter().filter(|s| s.cause == "own_code" || (KERNEL_CAUSES.contains(&s.cause.as_str()) && !s.ev.contains("ev="))).count();
         let key = key_lines(&keyf);
@@ -104,18 +258,23 @@ fn main() {
                 // ops on the thief's core whose interval contains a whole burst
                 let mut ops: Vec<&Slow> = slow.iter().filter(|s| s.cpu == core).collect();
                 ops.sort_by_key(|s| s.start);
+                // Every burst inside the victim's measured window preempted it, whether or not the parasite
+                // noticed: that is the denominator. A hit is a flagged operation that contains the burst.
+                let (w0, w1) = window(&keyf).unwrap_or((0, u64::MAX));
+                let in_window: Vec<&(u64, u64)> = bursts.iter().filter(|(a, b)| *a >= w0 && *b <= w1).collect();
                 let mut hits = vec![];
-                for (a, b) in &bursts {
+                for (a, b) in &in_window {
                     let i = ops.partition_point(|o| o.start <= *a);
                     if i > 0 && ops[i - 1].end >= *b { hits.push((ops[i - 1], c_ns(&clk, b - a))); }
                 }
                 let named = |s: &Slow| s.cause == "off_cpu" && s.ev.contains("next=thief");
                 let right = hits.iter().filter(|h| named(h.0)).count();
+                let hits_len = in_window.len();
                 let claimed = slow.iter().filter(|s| named(s)).count();
                 let wrong_thread = slow.iter().filter(|s| named(s) && s.cpu != core).count();
-                let (f, p) = (right as f64 / hits.len().max(1) as f64, right as f64 / claimed.max(1) as f64);
+                let (f, p) = (right as f64 / hits_len.max(1) as f64, right as f64 / claimed.max(1) as f64);
                 row(sc, if sc == "a" { "preempted: off_cpu next=thief" } else { "two threads: only the one on core 3" },
-                    hits.len(), f, p, lost, hits.len() >= 20 && f >= 0.95 && p >= 0.95 && wrong_thread == 0 && unproven == 0 && lost == 0);
+                    hits_len, f, p, lost, hits_len >= 20 && f >= 0.95 && p >= 0.95 && wrong_thread == 0 && unproven == 0 && lost == 0);
                 if sc == "a" {
                     // F: measured off-CPU time matches the thief's own record
                     // The thief cannot see its own wake-up and go-to-sleep kernel paths, so the true off-CPU time is
@@ -123,13 +282,30 @@ fn main() {
                     let mut extra: Vec<i64> = hits.iter().filter(|(s, _)| named(s)).filter_map(|(s, burst)| s.ev.split(',')
                         .find_map(|x| x.strip_prefix("ns=")).and_then(|x| x.parse::<i64>().ok()).map(|ns| ns - *burst as i64)).collect();
                     extra.sort();
-                    let covers = extra.iter().filter(|x| **x >= 0).count() as f64 / hits.len().max(1) as f64;
+                    let covers = extra.iter().filter(|x| **x >= 0).count() as f64 / hits_len.max(1) as f64;
                     let med = extra.get(extra.len() / 2).copied().unwrap_or(i64::MAX);
                     if !extra.is_empty() { println!("    off_cpu minus thief burst: median {med} ns, p90 {} ns, max {} ns", extra[extra.len() * 9 / 10], extra[extra.len() - 1]); }
-                    row("f", "off_cpu covers burst, median +<5us", hits.len(), covers, f64::NAN, lost, covers >= 0.95 && med < 5_000);
+                    // The exact check: the off-CPU time each thief accusation reports equals the time perf's own
+                    // switch events give for that operation, within 2 us.
+                    let exact = oracle.as_ref().map_or(0.0, |o| {
+                        let named_hits: Vec<_> = hits.iter().filter(|(s, _)| named(s)).collect();
+                        let good = named_hits.iter().filter(|(s, _)| s.ev.split(',').find_map(|x| x.strip_prefix("ns=")).and_then(|x| x.parse::<u64>().ok())
+                            .is_some_and(|ns| ns.abs_diff(o.off_ns(s.tid, clk.to_ns(s.start), clk.to_ns(s.end))) <= 2_000)).count();
+                        good as f64 / named_hits.len().max(1) as f64
+                    });
+                    row("f", "off_cpu time = perf's, +-2us; covers burst", hits_len, exact.min(covers), f64::NAN, lost,
+                        covers >= 0.95 && exact >= 0.95);
                 }
             }
-            "b" => { let (n, f) = found("page_fault", &|s| s.ev.contains("ev=")); row(sc, "page fault", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
+            "b" => {
+                let (n, f) = found("page_fault", &|s| s.ev.contains("ev="));
+                // precision: page faults blamed on operations the victim did not sabotage
+                let keyed: std::collections::HashSet<u64> = key.iter().map(|k| k.0).collect();
+                let claimed = slow.iter().filter(|s| s.cause == "page_fault").count();
+                let right = slow.iter().filter(|s| s.cause == "page_fault" && keyed.contains(&s.start)).count();
+                let p = right as f64 / claimed.max(1) as f64;
+                row(sc, "page fault", n, f, p, lost, n > 0 && f >= 0.95 && p >= 0.95 && unproven == 0 && lost == 0);
+            }
             "c" => {
                 let ks: Vec<u64> = key.iter().map(|k| k.0).collect();
                 let hit = ks.iter().filter(|k| by_start.get(k).is_some_and(|s| s.cause == "unexplained")).count();
@@ -210,6 +386,13 @@ fn main() {
                 if !wake.is_empty() && !run.is_empty() { println!("    idle states seen: {}; core wake-up (idle exit to first task): median {} ns, p90 {} ns; woken to running: median {} ns, p90 {} ns",
                     st.join(" "), wake[wake.len() / 2], wake[wake.len() * 9 / 10], run[run.len() / 2], run[run.len() * 9 / 10]); }
                 row(sc, "blocked 1 ms: idle state, exit, runnable", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0);
+            }
+            "p" => {
+                let txt = std::fs::read_to_string(&keyf).unwrap_or_default();
+                let get = |k: &str| txt.lines().find_map(|l| l.strip_prefix(k)).and_then(|x| x.trim().parse::<u64>().ok());
+                let (still, n) = (get("still_attached "), get("operations ").unwrap_or(0));
+                println!("    parasite killed at 0.8 s; the program ran {n} operations in 3 s and ended detached: {}", still == Some(0));
+                row(sc, "parasite killed: program carries on, detaches", 1, if still == Some(0) { 1.0 } else { 0.0 }, f64::NAN, 0, still == Some(0) && n > 1_000_000);
             }
             "l" => { let (n, f) = found("cache_miss", &|s| s.ev.contains("llc_misses=")); row(sc, "hw: random reads -> cache_miss", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
             "m" => { let (n, f) = found("more_work", &|s| s.ev.contains("instructions=")); row(sc, "hw: 50x work -> more_work", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
