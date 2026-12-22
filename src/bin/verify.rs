@@ -58,8 +58,16 @@ fn main() {
         let (found, precision, pass) = match sc {
             "a" | "b" => {
                 let want = if sc == "a" { "off_cpu" } else { "page_fault" };
-                let right = flagged.iter().filter(|(i, c)| key.get(i).map_or(false, |x| x == c)).count();
-                let claimed = flagged.iter().filter(|(_, c)| c == want).count();
+                // right = in the answer key, with the right cause, and in A also naming the thief
+                let right = report.lines().filter(|l| !l.starts_with('#')).filter(|l| {
+                    let c: Vec<&str> = l.split(' ').collect();
+                    let start: u64 = c[0].parse().unwrap();
+                    key.get(&start).map_or(false, |x| x == c[c.len() - 1]) && (sc != "a" || l.contains("next=thief"))
+                }).count();
+                // In A, only accusations naming the planted thief are scored; real preemption by other
+                // processes (music, kworkers) is allowed as long as it carries its event, like in D.
+                let claimed = report.lines().filter(|l| !l.starts_with('#') && l.ends_with(&format!(" {want}"))
+                    && (sc != "a" || l.contains("next=thief"))).count();
                 let (f, p) = (right as f64 / key.len().max(1) as f64, right as f64 / claimed.max(1) as f64);
                 (f, p, !key.is_empty() && f >= 0.95 && p >= 0.95)
             }

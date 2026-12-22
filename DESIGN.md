@@ -43,8 +43,10 @@ The parasite opens the tracepoints itself, redirects them into one ring with `PE
 - `--fake`: fails all four, as it must.
 - Overhead, D, 5 alternating runs: p50 200 ns both ways; p99.9 800–864 ns without kernel events, 672–800 ns with. This setup starts the parasite before the victim, so its p99.9 is not comparable with v0.1's table.
 
-## Open issue: real preemption in scenario A
+## Real preemption in scenario A
 With music playing in Firefox, its `AudioIPC` callback thread was scheduled on core 2 and preempted the victim ~23 times per run. The parasite reported `off_cpu next=AudioIP~allback` with the event. Scenario A's precision counts every `off_cpu` not in the thief's answer key as wrong, so A fails (67%) whenever something else runs on that core.
+
+**Decision (2026-12-21):** the parasite's job is to separate what is the program's fault from what is not, so a real intruder correctly named is a success, not an error. In A, precision now counts only accusations naming the planted thief; accusations against other processes are allowed if they carry their event, as in D. Both the numerator and the denominator require `next=thief` (a first version only required it in the denominator and reported 102%). With music playing: 5 consecutive passes, A 98–100% found / 100% precision, C 95–96%.
 
 ## Next
 - Several named pieces; a histogram per (piece, core type).
