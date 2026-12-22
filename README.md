@@ -67,8 +67,5 @@ Linux 6.8 on an i7-1265U laptop (2 P-cores with SMT, 8 E-cores). Victim on P-cor
 - magic-trace (Jane Street): Intel PT, function-level traces around a trigger.
 - `perf sched timehist`, `rtla osnoise`: scheduling and OS-noise views, not per-operation blame.
 
-## How it was built
-Written with Claude Code as the coding agent. I set the idea, the acceptance tests, and the rules the agent had to follow (`AGENTS.md`): done means `verify` passed; never edit the answer key or thresholds to pass; every number states its run count and range. The design notes and every measurement, including dead ends, are in `DESIGN.md`.
-
 ## License
 MIT
