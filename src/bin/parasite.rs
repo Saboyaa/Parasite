@@ -13,6 +13,8 @@ const SLOW_FACTOR: u64 = 5;
 /// An operation is judged once the clock is this far past its end, so every core's events are in.
 const SETTLE_NS: u64 = 2_000_000;
 const MAX_SLOW_LINES: usize = 1_000_000;
+/// Kernel events are merged across cores once they are this old: every core's ring has delivered by then.
+const MERGE_NS: u64 = 1_000_000;
 
 #[derive(Default)]
 struct Stats { p50: u64, dur: Histogram, own: Histogram, kernel: u64, off: u64, irq: u64, soft: u64, faults: u64, migrated: u64, crossed: u64, slow: u64 }
@@ -43,6 +45,7 @@ fn main() {
     let mut threads: Vec<Thread> = vec![];
     let mut names: HashMap<u16, String> = HashMap::new();
     let mut acc = account::Kernel::default();
+    let mut queues: Vec<VecDeque<(u64, parasite::kernel::Event)>> = kernels.iter().map(|_| VecDeque::new()).collect();
     let mut stats: BTreeMap<(u16, u16), Stats> = BTreeMap::new();
     let mut slow_lines: Vec<String> = vec![];
     let (mut tickets, mut slow_discarded, mut rng, mut exited_at) = (0u64, 0u64, 0x9E3779B97F4A7C15u64, None::<Instant>);
@@ -69,9 +72,22 @@ fn main() {
             if exited_at.is_none() && until_exit && !std::path::Path::new(&format!("/proc/{pid}")).exists() { exited_at = Some(Instant::now()); }
         }
         let mut work = 0;
-        for (c, k) in kernels.iter_mut() { work += k.drain(|t, e| acc.event(*c, t, e)); }
+        // Each core's events arrive in time order, but cores are drained one after another: merge them by
+        // time before accounting, or a thread that hops 2 -> 3 -> 2 looks like it never left core 2.
+        for (i, (_, k)) in kernels.iter_mut().enumerate() { let q = &mut queues[i]; work += k.drain(|t, e| q.push_back((t, e))); }
         for th in threads.iter_mut() { work += th.ring.drain(|t| th.pending.push_back(t)) as usize; }
         let now_ns = clk.to_ns(clock::start());
+        let cutoff = now_ns.saturating_sub(MERGE_NS);
+        loop {
+            let next = queues.iter().enumerate().filter_map(|(i, q)| q.front().map(|e| (e.0, i))).min();
+            match next {
+                Some((t, i)) if t < cutoff || exited_at.is_some() || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s) => {
+                    let (t, e) = queues[i].pop_front().unwrap();
+                    acc.event(kernels[i].0, t, e);
+                }
+                _ => break,
+            }
+        }
         let finishing = exited_at.map_or(false, |t| t.elapsed() > Duration::from_millis(20))
             || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s + 0.05);
         for th in threads.iter_mut() {
@@ -122,7 +138,7 @@ fn main() {
             if let Some(b) = threads.iter().filter_map(|t| t.pending.front()).map(|t| clk.to_ns(t.start)).min() { acc.prune(b.saturating_sub(SETTLE_NS)); }
             else { acc.prune(now_ns.saturating_sub(4 * SETTLE_NS)); }
         }
-        if finishing && threads.iter().all(|t| t.pending.is_empty()) && work == 0 { break; }
+        if finishing && threads.iter().all(|t| t.pending.is_empty()) && queues.iter().all(|q| q.is_empty()) && work == 0 { break; }
         if exited_at.is_none() && for_s.is_none() && !until_exit && t0.elapsed() > Duration::from_secs(3600) { break; }
         if work == 0 { std::hint::spin_loop(); }
     }

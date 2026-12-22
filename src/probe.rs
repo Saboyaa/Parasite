@@ -49,9 +49,8 @@ fn make_ring() -> Option<Ring> {
     let tid = TID.with(|t| *t);
     let d = dir(std::process::id());
     std::fs::create_dir_all(&d).ok()?;
-    let r = Ring::create(&format!("{d}/t-{tid}"), RING_SLOTS).ok()?;
-    r.set_tid(tid);
-    // measure this core's mark pair cost: spin 20 ms first so the core is at full speed, then median of 9 batches of 1,000
+    // Measure this core's mark pair cost BEFORE the ring file exists, so a parasite never reads it unset:
+    // spin 20 ms first so the core is at full speed, then take the median of 9 batches of 1,000.
     let w = std::time::Instant::now();
     while w.elapsed() < std::time::Duration::from_millis(20) { std::hint::spin_loop(); }
     let mut v: Vec<u64> = (0..9).map(|_| {
@@ -60,7 +59,12 @@ fn make_ring() -> Option<Ring> {
         (clock::end().0 - a) / 1000
     }).collect();
     v.sort();
+    // build under a temporary name and rename, so the file appears complete
+    let tmp = format!("{d}/.t-{tid}");
+    let r = Ring::create(&tmp, RING_SLOTS).ok()?;
+    r.set_tid(tid);
     r.set_mark_cost(v[4]);
+    std::fs::rename(&tmp, format!("{d}/t-{tid}")).ok()?;
     Some(r)
 }
 
