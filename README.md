@@ -46,7 +46,7 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 |---|---|
 | `child` | the slow child piece and how much of the excess it explains |
 | `migrated` | from core X to core Y (from `rdtscp` or from the scheduler), time off-CPU |
-| `off_cpu` | who held the core longest while the thread was out, when, and for exactly how long (`sched_switch` out/in) |
+| `off_cpu` | who held the core longest while the thread was out, when, and for exactly how long (`sched_switch` out/in). If the core went idle meanwhile: the idle state (`C1E`…`C10`), how long the core took from leaving idle to running a task (`exit_ns`), and how long the thread waited for its turn after being woken (`runnable_ns`) |
 | `interrupt` / `softirq` | the handler (`timer`, the IRQ's name, `softirq:NET_RX`...) and its measured duration (entry/exit) |
 | `page_fault` | when, and how many |
 | `waiting` | async pieces: polls, running ns, waiting ns, typical waiting |
@@ -78,9 +78,10 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 | K | async requests: 1 in 1,000 waits 100 µs; 1 in 1,000 works 50× more | `waiting` / not waiting, kernel not blamed | 98% (99% precision) / 98% |
 | L | `PARASITE_HW=1`, 200 random reads over 64 MB in 1 in 1,000 ops | `cache_miss` | 99% |
 | M | `PARASITE_HW=1`, 50× more work in 1 in 1,000 ops | `more_work` (instructions vs typical) | 98–99% |
-| N | `PARASITE_HW=1`, the core's max frequency switched every 5 ms | slow ops within 125 µs of a switch all explained; `slow_clock` ≥5× more frequent there than elsewhere | 96–99% explained; 10–33× |
+| N | `PARASITE_HW=1`, the core's max frequency switched every 5 ms | slow ops within 125 µs of a switch all explained; `slow_clock` ≥5× more frequent there than elsewhere | 99% explained; 10–36× |
+| O | 1 in 1,000 ops sleeps 1 ms inside the piece | `off_cpu` with idle state, `exit_ns` and `runnable_ns` | 96–99% |
 
-0 lost tickets and 0 lost kernel events in every run; peak memory 70 MB (the 64 MB buffer of L). A fake parasite that guesses fails every scenario. The ~1–2% not found are the sabotages inside the 10,000-operation warm-up, when "normal" is not known yet. Two scenarios need root once and skip themselves otherwise: I (`echo 4 | sudo tee /sys/class/net/lo/queues/rx-0/rps_cpus`, undo with `echo 0`) and N (`sudo chmod o+w /sys/devices/system/cpu/cpu2/cpufreq/scaling_max_freq`, until reboot).
+0 lost tickets and 0 lost kernel events in every run (5 consecutive passes of all 17 checks); peak memory 70 MB (the 64 MB buffer of L). A fake parasite that guesses fails every scenario. The ~1–2% not found are the sabotages inside the 10,000-operation warm-up, when "normal" is not known yet. Two scenarios need root once and skip themselves otherwise: I (`echo 4 | sudo tee /sys/class/net/lo/queues/rx-0/rps_cpus`, undo with `echo 0`) and N (`sudo chmod o+w /sys/devices/system/cpu/cpu2/cpufreq/scaling_max_freq`, until reboot).
 
 **Cost to the program** (J, P-core, i7-1265U, 5 runs): a ~90 ns operation takes ~125 ns with marks: **31–39 ns per piece** of throughput, while the measurement itself adds 7–10 ns, which is subtracted. For pieces shorter than ~200 ns, mark the enclosing piece instead. With `PARASITE_HW=1` (four counters read at each mark): **~68 ns per piece**, and the reported duration runs 3–22% above the same operation timed alone (3 runs). Use counters to find causes, not for fine timing.
 
@@ -89,13 +90,14 @@ Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus ke
 - `kworker`s and a Wi-Fi IRQ thread preempting for 5–36 µs.
 - ~230 slow operations per run (1.0–1.4 µs) on P-cores with **no** kernel event near them; zero on E-cores. Not SMI. With the counters on, the cause showed: during those operations the core ran 0.32 cycles per TSC tick against 1.95 normally. **The core's clock stopped: frequency changes.**
 - The timeline of one frequency change on the core, from scenario N: 0–50 µs after the request, an IPI (`call_function_single`, ~0.9 µs) plus untraced kernel work; at 50–125 µs, the clock stop (`slow_clock`).
+- **Waking a sleeping thread is expensive.** After a 1 ms sleep on core 2 the core visited C1E, C6, C8 and C10; from leaving idle to running any task took a median 24–36 µs (p90 ~40 µs), and the thread then waited a median ~3 µs (p90 ~17 µs) for its turn. A raw `perf record` of the same run, analysed separately, gave 24 µs and 3.3 µs. For a hot path: never sleep; busy-poll, and keep that core out of deep idle states.
 - ~850 slow operations per run are the 1 kHz timer tick. On a latency-critical box, isolated cores (`isolcpus`, `nohz_full`) remove them.
 - Switching core 2 to the `performance` governor did **not** reliably remove the clock stops on this laptop (3 alternating runs: 57, 25, 325 vs 139, 229, 132 under `powersave`): turbo and power limits still move the frequency. Fixing it needs min = max frequency, or turbo off.
 
 ## Limits
 - x86-64 Linux; needs `rdpid` for the cheapest start mark (falls back to `rdtscp`).
 - Async pieces: when a piece barely waited, kernel events on its thread are used; when it waited, the thread ran other tasks meanwhile, so only `waiting` vs own time is reported.
-- Hardware counters belong to the core type the thread started on (hybrid CPUs); C-states are not attributed separately from other clock stops.
+- Hardware counters belong to the core type the thread started on (hybrid CPUs). Idle states are attributed when a thread is off the CPU; a clock stop while the thread is running shows as `slow_clock`.
 - Process names with spaces or commas are written with `_` (`Socket Thread` → `Socket_Thread`).
 - `irq_work` entry/exit is refused by some kernels even with `perf_event_paranoid=-1`; refused events are listed in the report.
 

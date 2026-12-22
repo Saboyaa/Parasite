@@ -92,9 +92,16 @@ Result: 5 consecutive passes of all fifteen checks (A, F, B, C, D, E, G×2, H, I
 
 Result: 5 consecutive passes of all sixteen checks, 0 lost; the fake parasite fails all; clippy clean.
 
+## 1.3 (2026-12-22): Tokio example, idle states, wake-up cost
+- **Tokio example** (`examples/tokio.rs`): 2 workers, 20,000 requests awaiting a 200 µs timer. 40,000 marks, 0 lost; each request ~3 µs polled, 99.9% of its span waiting, about half resumed on another worker. The readable report now shows `wait%` and `crossed`. Workers should register at start (`on_thread_start`), since a thread's first mark calibrates for ~20 ms.
+- **Idle states:** `power:cpu_idle` per watched core, and `sched_wakeup`. An off-CPU stretch now carries the idle state the core spent longest in, `exit_ns` (core left idle → first task ran) and `runnable_ns` (thread woken → ran).
+- **What checking caught:** the first version reported a single "wake" time of ~33 µs. Raw `perf` showed why: sometimes another task (Obsidian, a Firefox thread) ran first and the victim waited its turn. Split into `exit_ns` and `runnable_ns`. Cross-checked against a raw `perf record` of 203 sleeps analysed separately: idle exit to first task median 24 µs (p90 36 µs), woken to running median 3.3 µs (p90 15 µs); the parasite's own runs give 16–36 µs and ~3 µs.
+- **Scenario O:** 1 in 1,000 operations sleeps 1 ms inside its piece; must be `off_cpu` with idle state, `exit_ns` and `runnable_ns`.
+
+Result: 5 consecutive passes of all seventeen checks, 0 lost; the fake parasite fails all; 9 unit tests; clippy clean.
+
 ## Next
-- Attribute C-states separately from frequency changes (residency counters).
-- A Tokio integration example.
+- Nothing planned. Use it on a real service and let what it finds decide.
 
 ## Abandon if
 - the marks slow the victim more than the defects it looks for;
