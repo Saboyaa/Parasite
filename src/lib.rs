@@ -1,4 +1,5 @@
 //! Shared pieces: clock, core pinning, the shared ring and the histogram.
+pub mod clock;
 pub mod kernel;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 

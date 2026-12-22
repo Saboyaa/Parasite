@@ -11,7 +11,6 @@ const SYS_PERF_EVENT_OPEN: i64 = 298;
 const PERF_TYPE_TRACEPOINT: u32 = 2;
 const IOC_SET_OUTPUT: u64 = 0x2405;
 const SAMPLE: u64 = (1 << 1) | (1 << 2) | (1 << 10); // TID, TIME, RAW
-const USE_CLOCKID: u64 = 1 << 25;
 const PAGE: usize = 4096;
 const DATA_PAGES: usize = 1024; // 4 MiB ring
 
@@ -34,7 +33,7 @@ fn offset(fmt: &str, field: &str) -> usize {
         .unwrap_or_else(|| panic!("field {field} is not in the event format"))
 }
 
-pub struct Kernel { base: *mut u8, data: usize, size: u64, kinds: std::collections::HashMap<u16, Kind>, pub lost: u64, _fds: Vec<i32> }
+pub struct Kernel { base: *mut u8, data: usize, size: u64, kinds: std::collections::HashMap<u16, Kind>, pub lost: u64, _fds: Vec<i32>, pub clock: Option<crate::clock::Clock> }
 // SAFETY: only the parasite reads the ring; the kernel writes the other side
 unsafe impl Send for Kernel {}
 
@@ -60,7 +59,7 @@ impl Kernel {
             };
             kinds.insert(id as u16, kind);
             let a = Attr { kind: PERF_TYPE_TRACEPOINT, size: std::mem::size_of::<Attr>() as u32, config: id, period: 1,
-                sample: SAMPLE, flags: USE_CLOCKID, clockid: 1, ..Default::default() };
+                sample: SAMPLE, ..Default::default() }; // default perf clock: TSC converts to it exactly
             // SAFETY: perf_event_open(attr, pid=-1, cpu, group=-1, flags=0); attr outlives the call
             let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, &a as *const Attr, -1i32, cpu, -1i32, 0u64) } as i32;
             if fd < 0 { return Err(format!("perf_event_open({n}) failed: {}", std::io::Error::last_os_error())); }
@@ -78,7 +77,9 @@ impl Kernel {
         let (data, size) = unsafe { (*(base.add(1040) as *const u64) as usize, *(base.add(1048) as *const u64)) };
         let data = if data == 0 { PAGE } else { data };
         let size = if size == 0 { (DATA_PAGES * PAGE) as u64 } else { size };
-        Ok(Kernel { base, data, size, kinds, lost: 0, _fds: fds })
+        // SAFETY: base is the live control page of the first event
+        let clock = unsafe { crate::clock::Clock::from_page(base) };
+        Ok(Kernel { base, data, size, kinds, lost: 0, _fds: fds, clock })
     }
 
     // SAFETY (both): data_head at 1024 and data_tail at 1032 of the control page, 8-byte aligned
