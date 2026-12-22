@@ -112,9 +112,12 @@ impl Kernel {
     }
 }
 
+/// Hardware counters for one operation next to what is typical for its piece (learned from non-slow ones).
+pub struct Hw { pub misses: f64, pub typ_misses: f64, pub instr: f64, pub typ_instr: f64, pub cpt: f64, pub typ_cpt: f64, pub known: bool }
+
 /// The verdict for one slow operation: (evidence, cause). Every accusation names its event.
 /// `excess` is how much longer than normal it took; `child` is the slowest child's (name, excess).
-pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: Option<(&str, u64)>) -> (String, &'static str) {
+pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: Option<(&str, u64)>, hw: Option<&Hw>) -> (String, &'static str) {
     if let Some((n, cx)) = child { if cx * 2 >= excess { return (format!("child={n},excess={cx}"), "child"); } }
     // a change of CPU is a fact (rdtscp says so), and it explains the off-CPU time that comes with it
     if let Some((a, z)) = migrated.or(b.migration()) {
@@ -132,6 +135,18 @@ pub fn verdict(b: &Breakdown, excess: u64, migrated: Option<(u32, u32)>, child: 
         return (format!("ev={},name={},ns={}", h.0, h.2, if soft_side { soft } else { irq }), if soft_side { "softirq" } else { "interrupt" });
     }
     if let Some(t) = b.faults.first() { return (format!("ev={t},count={}", b.faults.len()), "page_fault"); }
+    // No kernel event: ask the CPU's own counters, if they were on.
+    if let Some(h) = hw.filter(|h| h.known) {
+        if h.misses >= 20.0 && h.misses >= 4.0 * h.typ_misses + 10.0 {
+            return (format!("ev=pmu,llc_misses={:.0},typical={:.1}", h.misses, h.typ_misses), "cache_miss");
+        }
+        if h.instr >= 2.0 * h.typ_instr {
+            return (format!("ev=pmu,instructions={:.0},typical={:.0}", h.instr, h.typ_instr), "more_work");
+        }
+        if h.cpt <= 0.8 * h.typ_cpt {
+            return (format!("ev=pmu,cycles_per_tsc={:.2},typical={:.2}", h.cpt, h.typ_cpt), "slow_clock");
+        }
+    }
     ("-".into(), "unexplained")
 }
 
@@ -181,6 +196,19 @@ mod tests {
         assert_eq!(b.kernel_ns, 400);
     }
 
+    fn verdict_t(b: &Breakdown, e: u64, m: Option<(u32, u32)>, c: Option<(&str, u64)>) -> (String, &'static str) { verdict(b, e, m, c, None) }
+
+    #[test]
+    fn hardware_verdicts() {
+        let b = Breakdown::default();
+        let h = |mis: f64, ins: f64, cpt: f64| Hw { misses: mis, typ_misses: 1.0, instr: ins, typ_instr: 1000.0, cpt, typ_cpt: 1.2, known: true };
+        assert_eq!(verdict(&b, 900, None, None, Some(&h(300.0, 1000.0, 1.2))).1, "cache_miss");
+        assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 50000.0, 1.2))).1, "more_work");
+        assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 0.6))).1, "slow_clock");
+        assert_eq!(verdict(&b, 900, None, None, Some(&h(1.0, 1000.0, 1.2))).1, "unexplained");
+        assert_eq!(verdict(&b, 900, None, None, Some(&Hw { known: false, ..h(300.0, 1000.0, 1.2) })).1, "unexplained");
+    }
+
     #[test]
     fn verdicts() {
         let mut k = Kernel::default();
@@ -189,16 +217,16 @@ mod tests {
         k.event(2, 700, Event::Enter("softirq:NET_RX".into()));
         k.event(2, 900, Event::Exit);
         k.event(2, 950, Event::PageFault { tid: 7 });
-        assert_eq!(verdict(&k.explain(7, &[2], 0, 600), 400, None, None).1, "off_cpu");
-        assert_eq!(verdict(&k.explain(7, &[2], 600, 1000), 300, None, None).1, "softirq");
-        assert_eq!(verdict(&k.explain(7, &[2], 940, 1000), 5000, None, None).1, "page_fault");
-        assert_eq!(verdict(&k.explain(7, &[2], 2000, 3000), 900, Some((2, 3)), None), ("ev=rdtscp,from=2,to=3,off_ns=0".into(), "migrated"));
+        assert_eq!(verdict_t(&k.explain(7, &[2], 0, 600), 400, None, None).1, "off_cpu");
+        assert_eq!(verdict_t(&k.explain(7, &[2], 600, 1000), 300, None, None).1, "softirq");
+        assert_eq!(verdict_t(&k.explain(7, &[2], 940, 1000), 5000, None, None).1, "page_fault");
+        assert_eq!(verdict_t(&k.explain(7, &[2], 2000, 3000), 900, Some((2, 3)), None), ("ev=rdtscp,from=2,to=3,off_ns=0".into(), "migrated"));
         // moved to core 3 and back inside one operation: only the scheduler saw it
         k.event(2, 4000, sw(7, 0, "swapper"));
         k.event(3, 4100, sw(0, 7, "x"));
-        assert_eq!(verdict(&k.explain(7, &[2], 3900, 4500), 500, None, None), ("ev=sched_switch,from=2,to=3,off_ns=100".into(), "migrated"));
-        assert_eq!(verdict(&k.explain(7, &[2], 2000, 3000), 900, None, None).1, "unexplained");
-        assert_eq!(verdict(&k.explain(7, &[2], 0, 600), 400, None, Some(("inner", 300))).1, "child");
+        assert_eq!(verdict_t(&k.explain(7, &[2], 3900, 4500), 500, None, None), ("ev=sched_switch,from=2,to=3,off_ns=100".into(), "migrated"));
+        assert_eq!(verdict_t(&k.explain(7, &[2], 2000, 3000), 900, None, None).1, "unexplained");
+        assert_eq!(verdict_t(&k.explain(7, &[2], 0, 600), 400, None, Some(("inner", 300))).1, "child");
     }
 
     #[test]

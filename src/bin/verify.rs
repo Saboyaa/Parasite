@@ -35,14 +35,18 @@ fn pct(x: f64) -> String { if x.is_nan() { "-".into() } else { format!("{:.0}%",
 /// Runs one scenario and returns the report text plus the thief's bursts (if any).
 fn run(sc: &str, ops: &str, fake: bool, live: bool, dir: &str, thief_core: Option<u32>) -> (String, Vec<(u64, u64)>, String) {
     let (key, rep, th) = (format!("{dir}/key-{sc}"), format!("{dir}/report-{sc}"), format!("{dir}/thief-{sc}"));
-    let mut victim = Command::new(bin("victim")).args([sc, ops, &VICTIM_CORE.to_string(), &key]).spawn().unwrap();
+    let mut victim = Command::new(bin("victim"));
+    victim.args([sc, ops, &VICTIM_CORE.to_string(), &key]);
+    if matches!(sc, "l" | "m") { victim.env("PARASITE_HW", "1"); }
+    let mut victim = victim.spawn().unwrap();
     let cores = if matches!(sc, "e" | "h") { format!("{VICTIM_CORE},{}", VICTIM_CORE + 1) } else { VICTIM_CORE.to_string() };
     let mut p = Command::new(bin("parasite"));
     p.args(["record", "--pid", &victim.id().to_string(), "--cores", &cores, "--core", PARASITE_CORE, "--until-exit", "--out", &rep]);
     if fake { p.arg("--fake"); }
     if !live { p.arg("--no-kernel"); }
     let mut p = p.spawn().unwrap();
-    let mut t = thief_core.map(|c| Command::new("taskset").args(["-c", &c.to_string(), &bin("thief"), "900", &th]).stdout(Stdio::null()).spawn().unwrap());
+    let tool = if sc == "i" { "flood" } else { "thief" };
+    let mut t = thief_core.map(|c| Command::new("taskset").args(["-c", &c.to_string(), &bin(tool), "900", &th]).stdout(Stdio::null()).spawn().unwrap());
     let ok = victim.wait().unwrap().success();
     let pok = p.wait().unwrap().success();
     if let Some(t) = t.as_mut() { t.wait().unwrap(); }
@@ -56,7 +60,7 @@ fn main() {
     let fake = args.iter().any(|a| a == "--fake");
     let live = !args.iter().any(|a| a == "--no-kernel");
     let mut chosen: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(|s| s.as_str()).collect();
-    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "j"]; }
+    if chosen.is_empty() { chosen = vec!["a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m"]; }
     let clk = Clock::open().expect("clock");
     let dir = std::env::temp_dir().join(format!("parasite-verify-{}", std::process::id())).display().to_string();
     std::fs::create_dir_all(&dir).unwrap();
@@ -67,7 +71,15 @@ fn main() {
         all &= pass;
     };
     for sc in chosen {
-        let thief_core = match sc { "a" => Some(VICTIM_CORE), "e" => Some(VICTIM_CORE + 1), _ => None };
+        if sc == "i" {
+            // needs loopback packets steered to the victim's core (root, once): see SPEC-1.0.md
+            let mask = std::fs::read_to_string("/sys/class/net/lo/queues/rx-0/rps_cpus").unwrap_or_default();
+            if u64::from_str_radix(mask.trim().replace(',', "").as_str(), 16).unwrap_or(0) & (1 << VICTIM_CORE) == 0 {
+                println!("i   SKIPPED: run  echo 4 | sudo tee /sys/class/net/lo/queues/rx-0/rps_cpus  (undo: echo 0)");
+                continue;
+            }
+        }
+        let thief_core = match sc { "a" => Some(VICTIM_CORE), "e" => Some(VICTIM_CORE + 1), "i" => Some(VICTIM_CORE + 1), _ => None };
         let ops = match sc { "a" | "e" => "4000000", _ => "2000000" };
         let (rep, bursts, keyf) = run(sc, ops, fake, live, &dir, thief_core);
         let lost = header(&rep, "dropped") + header(&rep, "kernel_events_lost") + header(&rep, "slow_discarded");
@@ -142,6 +154,33 @@ fn main() {
                 println!("    cost to the program: {:.1} ns per op without marks, {:.1} with (+{:.1} ns per piece)", plain[0], marked[0], marked[0] - plain[0]);
                 row(sc, "accuracy: own p50 within 5% of alone", 1, 1.0 - err, f64::NAN, lost, err <= 0.05 && lost == 0);
             }
+            "k" => {
+                // the key holds a TSC inside each request's span: match by containment
+                let mut sl: Vec<&Slow> = slow.iter().collect();
+                sl.sort_by_key(|s| s.start);
+                for (want, what) in [("waiting", "async: waited 100 us -> waiting"), ("unexplained", "async: 50x work, not waiting")] {
+                    let ks: Vec<u64> = key.iter().filter(|k| k.1 == want).map(|k| k.0).collect();
+                    let hit = ks.iter().filter(|k| { let i = sl.partition_point(|s| s.start <= **k); i > 0 && sl[i - 1].end >= **k && sl[i - 1].cause == want }).count();
+                    let claimed = slow.iter().filter(|s| s.cause == want).count();
+                    let (f, p) = (hit as f64 / ks.len().max(1) as f64, hit as f64 / claimed.max(1) as f64);
+                    // like C: own time with no event is "unexplained"; the hardware makes some on its own, so no precision there
+                    let p = if want == "waiting" { p } else { f64::NAN };
+                    row(sc, what, ks.len(), f, p, lost, !ks.is_empty() && f >= 0.95 && (p.is_nan() || p >= 0.95) && unproven == 0 && lost == 0);
+                }
+            }
+            "i" => {
+                // ops on the victim's core that overlap a burst (plus 200 us for the softirq to run) and were slow
+                let near = |s: &Slow| bursts.iter().any(|(a, b)| s.start < b + c_cycles(&clk, 200_000) && s.end > *a);
+                let netrx = |s: &Slow| s.cause == "softirq" && s.ev.contains("NET_RX");
+                let hit: Vec<&Slow> = slow.iter().filter(|s| near(s)).collect();
+                let right = hit.iter().filter(|s| netrx(s)).count();
+                let claimed = slow.iter().filter(|s| netrx(s)).count();
+                let claimed_near = slow.iter().filter(|s| netrx(s) && near(s)).count();
+                let (f, p) = (right as f64 / hit.len().max(1) as f64, claimed_near as f64 / claimed.max(1) as f64);
+                row(sc, "network: NET_RX bursts -> softirq", hit.len(), f, p, lost, hit.len() >= 20 && f >= 0.95 && p >= 0.95 && unproven == 0 && lost == 0);
+            }
+            "l" => { let (n, f) = found("cache_miss", &|s| s.ev.contains("llc_misses=")); row(sc, "hw: random reads -> cache_miss", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
+            "m" => { let (n, f) = found("more_work", &|s| s.ev.contains("instructions=")); row(sc, "hw: 50x work -> more_work", n, f, f64::NAN, lost, n > 0 && f >= 0.95 && unproven == 0 && lost == 0); }
             _ => panic!("unknown scenario {sc}"),
         }
     }
@@ -149,3 +188,4 @@ fn main() {
     std::process::exit(if all { 0 } else { 1 });
 }
 fn c_ns(c: &Clock, cycles: u64) -> u64 { c.delta_ns(cycles) }
+fn c_cycles(c: &Clock, ns: u64) -> u64 { (ns as f64 * (1u64 << 20) as f64 / c.delta_ns(1 << 20) as f64) as u64 }

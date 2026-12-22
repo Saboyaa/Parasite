@@ -2,6 +2,7 @@
 pub mod clock;
 pub mod kernel;
 pub mod probe;
+pub mod hw;
 pub mod account;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
@@ -46,11 +47,19 @@ pub struct Ticket {
     pub start_tid: u32,
     pub piece: u16,
     pub depth: u8,
-    pub _pad: u8,
+    /// FLAG_ASYNC, FLAG_HW
+    pub flags: u8,
     pub start_cpu: u16,
     pub end_cpu: u16,
-    pub _pad2: u32,
+    /// Async pieces: TSC cycles spent being polled (the rest of the span was waiting).
+    pub running: u32,
+    /// With hardware counters on: core cycles, instructions and last-level cache misses during the piece.
+    pub hw: [u32; 3],
+    /// Async pieces: how many times the future was polled.
+    pub polls: u32,
 }
+pub const FLAG_ASYNC: u8 = 1;
+pub const FLAG_HW: u8 = 2;
 
 #[repr(C, align(64))]
 struct CacheLine<T>(T);

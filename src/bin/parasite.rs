@@ -3,7 +3,7 @@
 //!
 //! Attaches to the rings an instrumented process publishes in /dev/shm/parasite-<pid>/, watches the
 //! kernel on the given cores, and accounts for every operation. Writes a report (see README).
-use parasite::{account, clock::{self, Clock}, kernel::Kernel, pin_to_core, probe, Histogram, Ring, Ticket};
+use parasite::{account, clock::{self, Clock}, kernel::Kernel, pin_to_core, probe, Histogram, Ring, Ticket, FLAG_ASYNC, FLAG_HW};
 use std::{collections::{BTreeMap, HashMap, VecDeque}, io::Write, time::{Duration, Instant}};
 
 /// The first operations of each (piece, cpu) only teach what normal looks like.
@@ -17,7 +17,8 @@ const MAX_SLOW_LINES: usize = 1_000_000;
 const MERGE_NS: u64 = 1_000_000;
 
 #[derive(Default)]
-struct Stats { p50: u64, dur: Histogram, own: Histogram, kernel: u64, off: u64, irq: u64, soft: u64, faults: u64, migrated: u64, crossed: u64, slow: u64 }
+struct Stats { p50: u64, dur: Histogram, own: Histogram, kernel: u64, off: u64, irq: u64, soft: u64, faults: u64, migrated: u64, crossed: u64, slow: u64,
+    wait: u64, run: u64, typ: [f64; 3], hw_n: u64, hw_sum: [f64; 3] }
 
 /// Per ring: pending tickets and, per depth, what the children of the open parent did.
 struct Thread { ring: Ring, tid: u32, mark_cost_ns: u64, pending: VecDeque<Ticket>, kids: Vec<Kids> }
@@ -99,25 +100,63 @@ fn main() {
                 tickets += 1;
                 work += 1;
                 let dur = e.saturating_sub(s);
+                let st = stats.entry((t.piece, t.end_cpu)).or_default();
+                // the p50 moves slowly: recompute it every 1,024 operations instead of scanning the histogram each time
+                if st.dur.count() % 1024 == 0 { st.p50 = st.dur.quantile(0.5); }
+                let p50 = st.p50;
+                let warm = st.dur.count() >= WARMUP;
+                let excess = dur.saturating_sub(p50);
+                let slow = warm && (dur > SLOW_FACTOR * p50 || (fake && { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng % 500 == 0 }));
+                let name = names.get(&t.piece).map_or("?", |s| s.as_str()).to_string();
+                if t.flags & FLAG_ASYNC != 0 {
+                    // Async piece: the thread ran other tasks while this one waited, so the kernel's view of the
+                    // thread says nothing about it. Split the span into polled (running) and waiting.
+                    let run = clk.delta_ns(t.running as u64).min(dur);
+                    let wait = dur - run;
+                    st.dur.add(dur); st.own.add(run.saturating_sub(th.mark_cost_ns * t.polls as u64));
+                    st.wait += wait; st.run += run;
+                    st.crossed += (t.start_tid != 0 && t.start_tid != th.tid) as u64;
+                    if slow {
+                        st.slow += 1;
+                        let typical_wait = st.wait / st.dur.count().max(1);
+                        let ev = format!("ev=marks,polls={},run_ns={run},wait_ns={wait},typical_wait_ns={typical_wait}", t.polls);
+                        let waited = wait.saturating_sub(typical_wait) * 2 >= excess;
+                        // Barely waited: the thread was on this task for the whole span, so the kernel's view applies.
+                        let (ev, cause, kns) = if fake { (ev, "off_cpu", 0) } else if waited { (ev, "waiting", 0) } else {
+                            let cpus = [t.start_cpu as u32, t.end_cpu as u32];
+                            let cpus = if t.start_cpu == t.end_cpu { &cpus[..1] } else { &cpus[..] };
+                            let b = if kernels.is_empty() { account::Breakdown::default() } else { acc.explain(th.tid, cpus, s, e) };
+                            match account::verdict(&b, excess, None, None, None) {
+                                (_, "unexplained") => (ev, "unexplained", b.kernel_ns),
+                                (kev, c) => (kev, c, b.kernel_ns),
+                            }
+                        };
+                        if slow_lines.len() < MAX_SLOW_LINES { slow_lines.push(format!("{} {} {} {name} {} {dur} {kns} {ev} {cause}", t.start, t.end, th.tid, t.end_cpu)); }
+                        else { slow_discarded += 1; }
+                    }
+                    continue;
+                }
                 let cpus = [t.start_cpu as u32, t.end_cpu as u32];
                 let cpus = if t.start_cpu == t.end_cpu { &cpus[..1] } else { &cpus[..] };
                 let b = if kernels.is_empty() { account::Breakdown::default() } else { acc.explain(th.tid, cpus, s, e) };
                 let d = t.depth as usize;
                 if th.kids.len() < d + 2 { th.kids.resize(d + 2, Kids::default()); }
                 let kids = std::mem::take(&mut th.kids[d + 1]);
-                let st = stats.entry((t.piece, t.end_cpu)).or_default();
-                // the p50 moves slowly: recompute it every 1,024 operations instead of scanning the histogram each time
-                if st.dur.count() % 1024 == 0 { st.p50 = st.dur.quantile(0.5); }
-                let p50 = st.p50;
-                let warm = st.dur.count() >= WARMUP;
                 let own = dur.saturating_sub(kids.time).saturating_sub(b.kernel_ns.saturating_sub(kids.kernel)).saturating_sub(th.mark_cost_ns);
                 st.dur.add(dur); st.own.add(own);
                 st.kernel += b.kernel_ns; st.off += b.off_ns(); st.irq += b.irq_ns(); st.soft += b.softirq_ns(); st.faults += b.faults.len() as u64;
                 let migrated = (t.start_cpu != t.end_cpu).then_some((t.start_cpu as u32, t.end_cpu as u32)).or(b.migration());
                 st.migrated += migrated.is_some() as u64;
                 st.crossed += (t.start_tid != 0 && t.start_tid != th.tid) as u64;
-                let excess = dur.saturating_sub(p50);
-                let slow = warm && (dur > SLOW_FACTOR * p50 || (fake && { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng % 500 == 0 }));
+                // hardware counters: what this piece usually looks like, learned from operations that were not slow
+                let hw = (t.flags & FLAG_HW != 0).then(|| {
+                    let tsc = (t.end - t.start).max(1) as f64;
+                    let (cyc, ins, mis) = (t.hw[0] as f64, t.hw[1] as f64, t.hw[2] as f64);
+                    let view = account::Hw { misses: mis, typ_misses: st.typ[2], instr: ins, typ_instr: st.typ[1], cpt: cyc / tsc, typ_cpt: st.typ[0], known: st.hw_n >= 1000 };
+                    st.hw_sum[0] += cyc; st.hw_sum[1] += ins; st.hw_sum[2] += mis;
+                    if !slow { let a = if st.hw_n < 1000 { 1.0 / (st.hw_n + 1) as f64 } else { 0.001 }; for (k, x) in [cyc / tsc, ins, mis].into_iter().enumerate() { st.typ[k] += a * (x - st.typ[k]); } st.hw_n += 1; }
+                    view
+                });
                 // tell the parent what this child did
                 let k = &mut th.kids[d];
                 k.time += dur; k.kernel += b.kernel_ns;
@@ -126,9 +165,8 @@ fn main() {
                     st.slow += 1;
                     let child = kids.slowest.map(|(p, x)| (names.get(&p).map_or("?", |s| s.as_str()).to_string(), x));
                     let (ev, cause) = if fake { ("-".to_string(), ["off_cpu", "page_fault", "own_code"][slow_lines.len() % 3]) }
-                        else { account::verdict(&b, excess, migrated, child.as_ref().map(|(n, x)| (n.as_str(), *x))) };
+                        else { account::verdict(&b, excess, migrated, child.as_ref().map(|(n, x)| (n.as_str(), *x)), hw.as_ref()) };
                     if slow_lines.len() < MAX_SLOW_LINES {
-                        let name = names.get(&t.piece).map_or("?", |s| s.as_str());
                         slow_lines.push(format!("{} {} {} {name} {} {dur} {} {ev} {cause}", t.start, t.end, th.tid, t.end_cpu, b.kernel_ns));
                     } else { slow_discarded += 1; }
                 }
@@ -153,12 +191,16 @@ fn main() {
         cores.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","), t0.elapsed().as_secs_f64(), threads.len()).unwrap();
     for t in &threads { writeln!(f, "# thread {} mark_cost_ns {}", t.tid, t.mark_cost_ns).unwrap(); }
     if let Some((_, k)) = kernels.first() { if !k.skipped.is_empty() { writeln!(f, "# events refused by the kernel (not watched): {}", k.skipped.join(" ")).unwrap(); } }
-    writeln!(f, "## pieces: piece cpu n p50 p99 p999 max own_p50 own_p99 kernel% off_cpu_ns irq_ns softirq_ns faults migrated crossed slow").unwrap();
+    writeln!(f, "## pieces: piece cpu n p50 p99 p999 max own_p50 own_p99 kernel% off_cpu_ns irq_ns softirq_ns faults migrated crossed slow wait_ns run_ns ipc llc_miss_per_op cycles_per_tsc").unwrap();
     for ((p, c), s) in &stats {
         let sum_dur: f64 = s.dur.mean() * s.dur.count() as f64;
-        writeln!(f, "{} {c} {} {} {} {} {} {} {} {:.3} {} {} {} {} {} {} {}", names.get(p).map_or("?", |s| s.as_str()), s.dur.count(), s.dur.quantile(0.5), s.dur.quantile(0.99),
+        write!(f, "{} {c} {} {} {} {} {} {} {} {:.3} {} {} {} {} {} {} {}", names.get(p).map_or("?", |s| s.as_str()), s.dur.count(), s.dur.quantile(0.5), s.dur.quantile(0.99),
             s.dur.quantile(0.999), s.dur.max(), s.own.quantile(0.5), s.own.quantile(0.99), 100.0 * s.kernel as f64 / sum_dur.max(1.0),
             s.off, s.irq, s.soft, s.faults, s.migrated, s.crossed, s.slow).unwrap();
+        // the extra columns go on the same line
+        let hwn = s.dur.count().max(1) as f64;
+        let hw_cols = if s.hw_sum[0] > 0.0 { format!("{:.2} {:.2} {:.2}", s.hw_sum[1] / s.hw_sum[0], s.hw_sum[2] / hwn, s.typ[0]) } else { "- - -".into() };
+        writeln!(f, " {} {} {hw_cols}", s.wait, s.run).unwrap();
     }
     writeln!(f, "## slow: start_tsc end_tsc tid piece cpu dur_ns kernel_ns evidence cause").unwrap();
     for l in &slow_lines { writeln!(f, "{l}").unwrap(); }

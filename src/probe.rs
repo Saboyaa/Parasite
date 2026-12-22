@@ -8,7 +8,8 @@
 //! ```
 //! Each thread gets its own ring in `/dev/shm/parasite-<pid>/` on its first mark. Until a parasite
 //! attaches, a mark costs two TSC reads and one relaxed load.
-use crate::{clock, Ring, Ticket};
+use crate::{clock, hw::Counters, Ring, Ticket, FLAG_ASYNC, FLAG_HW};
+use std::{future::Future, pin::Pin, task::{Context, Poll}};
 use std::{cell::{Cell, RefCell}, io::Write, sync::{atomic::{AtomicU32, Ordering::*}, Mutex}};
 
 const RING_SLOTS: u64 = 1 << 16;
@@ -43,6 +44,8 @@ thread_local! {
     // SAFETY: gettid has no preconditions; cached because it is a syscall
     static TID: u32 = unsafe { gettid() };
     static HAS_RDPID: bool = clock::has_rdpid();
+    /// Hardware counters for this thread, when PARASITE_HW=1 (read with rdpmc at each mark).
+    static HW: Option<Counters> = if std::env::var_os("PARASITE_HW").is_some() { Counters::open().ok() } else { None };
 }
 
 #[cold]
@@ -73,18 +76,33 @@ fn make_ring() -> Option<Ring> {
 }
 
 /// A piece in progress. Dropping it records the ticket.
-pub struct Piece { start: u64, start_tid: u32, id: u16, depth: u8, start_cpu: u16 }
+pub struct Piece { start: u64, start_tid: u32, id: u16, depth: u8, start_cpu: u16, hw: [u64; 3], has_hw: bool }
+
+#[inline(always)]
+fn read_hw() -> Option<[u64; 3]> { HW.with(|h| h.as_ref().and_then(|c| c.read())) }
+
+#[inline(always)]
+fn push(t: Ticket) {
+    RING.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.is_none() { *r = make_ring(); }
+        if let Some(r) = r.as_ref() { r.push(t) }
+    });
+}
+
+fn delta32(a: [u64; 3], b: [u64; 3]) -> [u32; 3] { [0, 1, 2].map(|i| b[i].wrapping_sub(a[i]).min(u32::MAX as u64) as u32) }
 
 impl Piece {
     /// Raw TSC at the start of this piece (tests use it to write answer keys).
     pub fn start_tsc(&self) -> u64 { self.start }
     #[inline(always)]
     pub fn begin(id: u16) -> Piece {
-        if !cfg!(feature = "enabled") { return Piece { start: 0, start_tid: 0, id: 0, depth: 0, start_cpu: 0 }; }
+        if !cfg!(feature = "enabled") { return Piece { start: 0, start_tid: 0, id: 0, depth: 0, start_cpu: 0, hw: [0; 3], has_hw: false }; }
         let depth = DEPTH.with(|d| { let v = d.get(); d.set(v.saturating_add(1)); v });
+        let hw = read_hw();
         // rdtsc + rdpid when available (does not stall the pipeline); rdtscp otherwise
         let (start, cpu) = if HAS_RDPID.with(|h| *h) { clock::start_cpu() } else { clock::end() };
-        Piece { start, start_tid: TID.with(|t| *t), id, depth, start_cpu: cpu as u16 }
+        Piece { start, start_tid: TID.with(|t| *t), id, depth, start_cpu: cpu as u16, hw: hw.unwrap_or([0; 3]), has_hw: hw.is_some() }
     }
 }
 
@@ -93,15 +111,50 @@ impl Drop for Piece {
     fn drop(&mut self) {
         if !cfg!(feature = "enabled") { return; }
         let (end, cpu) = clock::end();
+        let hw = if self.has_hw { read_hw() } else { None };
         DEPTH.with(|d| d.set(self.depth));
-        let t = Ticket { start: self.start, end, start_tid: self.start_tid, piece: self.id, depth: self.depth, _pad: 0,
-            start_cpu: self.start_cpu, end_cpu: cpu as u16, _pad2: 0 };
-        RING.with(|r| {
-            let mut r = r.borrow_mut();
-            if r.is_none() { *r = make_ring(); }
-            if let Some(r) = r.as_ref() { r.push(t) }
-        });
+        push(Ticket { start: self.start, end, start_tid: self.start_tid, piece: self.id, depth: self.depth,
+            flags: if hw.is_some() { FLAG_HW } else { 0 }, start_cpu: self.start_cpu, end_cpu: cpu as u16, running: 0,
+            hw: hw.map_or([0; 3], |h| delta32(self.hw, h)), polls: 0 });
     }
+}
+
+/// A future measured across its `.await`s: total span, time actually being polled, and number of polls.
+/// Build it with `parasite::traced!("name", fut)`. Works with any executor (Tokio included).
+pub struct Traced<F> { inner: F, id: u16, start: u64, start_tid: u32, start_cpu: u16, running: u64, polls: u32 }
+
+impl<F: Future> Traced<F> {
+    pub fn new(id: u16, inner: F) -> Self { Traced { inner, id, start: 0, start_tid: 0, start_cpu: 0, running: 0, polls: 0 } }
+}
+
+impl<F: Future> Future for Traced<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `inner` is never moved out of the pinned struct; the other fields are plain data
+        let this = unsafe { self.get_unchecked_mut() };
+        if !cfg!(feature = "enabled") { return unsafe { Pin::new_unchecked(&mut this.inner) }.poll(cx); }
+        let (t0, cpu) = if HAS_RDPID.with(|h| *h) { clock::start_cpu() } else { clock::end() };
+        if this.polls == 0 { this.start = t0; this.start_cpu = cpu as u16; this.start_tid = TID.with(|t| *t); }
+        // SAFETY: as above; `inner` stays where it is
+        let r = unsafe { Pin::new_unchecked(&mut this.inner) }.poll(cx);
+        let (t1, cpu1) = clock::end();
+        this.running += t1 - t0;
+        this.polls += 1;
+        if r.is_ready() {
+            push(Ticket { start: this.start, end: t1, start_tid: this.start_tid, piece: this.id, depth: 0, flags: FLAG_ASYNC,
+                start_cpu: this.start_cpu, end_cpu: cpu1 as u16, running: this.running.min(u32::MAX as u64) as u32, hw: [0; 3], polls: this.polls });
+        }
+        r
+    }
+}
+
+/// Wraps a future: `parasite::traced!("fetch", client.get(url)).await`.
+#[macro_export]
+macro_rules! traced {
+    ($name:literal, $fut:expr) => {{
+        static ID: ::std::sync::atomic::AtomicU32 = ::std::sync::atomic::AtomicU32::new(0);
+        $crate::probe::Traced::new($crate::probe::id_for(&ID, $name), $fut)
+    }};
 }
 
 /// Makes sure this thread's ring exists, so a parasite can attach before the first piece.

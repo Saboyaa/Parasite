@@ -51,6 +51,7 @@ fn main() {
     pin_to_core(core);
     match sc {
         'a' | 'b' | 'c' | 'd' => plain(n, &mut key, sc),
+        'i' => plain(n, &mut key, 'd'),
         'e' => {
             let t = std::thread::spawn(move || { pin_to_core(core + 1); plain(n, &mut std::io::sink(), 'd') });
             plain(n, &mut std::io::sink(), 'd');
@@ -110,10 +111,90 @@ fn main() {
             writeln!(key, "throughput_plain_ns {:.1} {:.1} {:.1}", thr_plain[2], thr_plain[0], thr_plain[4]).unwrap();
             writeln!(key, "throughput_marked_ns {:.1} {:.1} {:.1}", thr_marked[2], thr_marked[0], thr_marked[4]).unwrap();
         }
+        'k' => async_scenario(n / 5, &mut key),
+        'l' => {
+            // 64 MB, touched up front so the sabotage costs cache misses and not page faults
+            let big: Vec<u64> = vec![1; 8 << 20];
+            attach_or_die();
+            let mut x = 0x9E3779B97F4A7C15u64;
+            for i in 0..n {
+                let sabotage = i % 1000 == 999;
+                let p = piece!("op");
+                spin_work(150, i);
+                if sabotage {
+                    let mut acc = 0u64;
+                    for _ in 0..200 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; acc = acc.wrapping_add(big[(x % big.len() as u64) as usize]); }
+                    std::hint::black_box(acc);
+                    writeln!(key, "{} cache_miss", p.start_tsc()).unwrap();
+                }
+            }
+        }
+        'm' => {
+            attach_or_die();
+            for i in 0..n {
+                let sabotage = i % 1000 == 999;
+                let p = piece!("op");
+                spin_work(if sabotage { 7500 } else { 150 }, i);
+                if sabotage { writeln!(key, "{} more_work", p.start_tsc()).unwrap(); }
+            }
+        }
         _ => panic!("unknown scenario"),
     }
     key.flush().unwrap();
     // give the parasite time to see the last tickets before the rings go away
     std::thread::sleep(Duration::from_millis(30));
     probe::cleanup();
+}
+
+/// Scenario K: async pieces on a tiny executor. Each request yields once. One in 1,000 waits 100 us for a
+/// timer thread before it is woken (waiting); another one in 1,000 does 50x more work inside its poll (running).
+/// The answer key holds the TSC at the request's first poll, which falls inside the piece's span.
+fn async_scenario(n: u64, key: &mut impl Write) {
+    use std::{future::Future, pin::Pin, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc}, task::{Context, Poll, Wake, Waker}};
+    // A wake sets a flag; the executor parks until the flag is set (park alone can return early on a stale token).
+    struct Unpark(std::thread::Thread, AtomicBool);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) { self.wake_by_ref() }
+        fn wake_by_ref(self: &Arc<Self>) { self.1.store(true, Ordering::Release); self.0.unpark() }
+    }
+    let (tx, rx) = mpsc::channel::<(u64, Waker)>();
+    let c = clock::Clock::open().unwrap();
+    std::thread::spawn(move || {
+        pin_to_core(4);
+        while let Ok((due, w)) = rx.recv() { while clock::start() < due { std::hint::spin_loop(); } w.wake(); }
+    });
+    struct Req { i: u64, polled: bool, kind: u8, tx: mpsc::Sender<(u64, Waker)>, wait: u64, first: u64 }
+    impl Future for Req {
+        type Output = u64;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u64> {
+            if !self.polled {
+                self.polled = true;
+                self.first = clock::start();
+                spin_work(if self.kind == 2 { 7500 } else { 150 }, self.i);
+                if self.kind == 1 { let due = clock::start() + self.wait; self.tx.send((due, cx.waker().clone())).unwrap(); }
+                else { cx.waker().wake_by_ref(); }
+                return Poll::Pending;
+            }
+            spin_work(50, self.i);
+            Poll::Ready(self.first)
+        }
+    }
+    attach_or_die();
+    let unpark = Arc::new(Unpark(std::thread::current(), AtomicBool::new(false)));
+    let waker = Waker::from(unpark.clone());
+    let mut cx = Context::from_waker(&waker);
+    let wait_cycles = (100_000.0 * (1u64 << 20) as f64 / c.delta_ns(1 << 20) as f64) as u64; // 100 us in TSC cycles
+    for i in 0..n {
+        let kind = match i % 1000 { 999 => 1, 499 => 2, _ => 0 };
+        let mut f = parasite::traced!("request", Req { i, polled: false, kind, tx: tx.clone(), wait: wait_cycles, first: 0 });
+        // SAFETY: `f` lives on this stack frame and is not moved while pinned
+        let mut f = unsafe { Pin::new_unchecked(&mut f) };
+        let first = loop {
+            match f.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => break v,
+                Poll::Pending => { while !unpark.1.swap(false, Ordering::Acquire) { std::thread::park() } }
+            }
+        };
+        if kind != 0 { writeln!(key, "{first} {}", if kind == 1 { "waiting" } else { "unexplained" }).unwrap(); }
+    }
 }
