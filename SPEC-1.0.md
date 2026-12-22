@@ -42,5 +42,8 @@ Plus: 0 lost tickets, 0 lost kernel events, fake parasite fails everything.
 5. Library API, feature flag, CLI.
 6. Tokio.
 
+## Status (2026-12-22)
+Done and verified: 1–5, 7, and 8 partially (thread crossing is reported; running vs waiting is not split yet). Scenario I (NET_RX) is not in the default run: it needs root to steer loopback packets. F and J criteria were changed; see DESIGN.md "1.0".
+
 ## Not in 1.0
 Hardware counters for the unexplained stalls (frequency, C-states, cache): 1.1. Non-Linux, non-x86.

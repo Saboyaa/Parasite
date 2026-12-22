@@ -48,10 +48,28 @@ With music playing in Firefox, its `AudioIPC` callback thread was scheduled on c
 
 **Decision (2026-12-21):** the parasite's job is to separate what is the program's fault from what is not, so a real intruder correctly named is a success, not an error. In A, precision now counts only accusations naming the planted thief; accusations against other processes are allowed if they carry their event, as in D. Both the numerator and the denominator require `next=thief` (a first version only required it in the denominator and reported 102%). With music playing: 5 consecutive passes, A 98–100% found / 100% precision, C 95–96%.
 
+## 1.0 (2026-12-22)
+Spec: `SPEC-1.0.md`. What `verify` caught on the way, in order:
+
+1. **Kernel events were on CLOCK_MONOTONIC**, but the kernel's TSC conversion targets the default perf clock: 13,000 s apart. Fixed by using the default perf clock. `clockcheck`: 200 forced context switches, converted TSC and kernel time always in order (switch-out 0.45–7 µs after the last mark).
+2. **Fences doubled the mark cost** (P-core pair 18.8 ns fenced, 12.9 unfenced, CLOCK_MONOTONIC 23.3; E-core 35.2 / 20.5 / 37.2; median of 5 × 10M). Unfenced chosen.
+3. **`irq_work` exit refused** by the kernel even with paranoid -1 (also for `perf record`). Now the pair is skipped and listed in the report.
+4. **The parasite could not keep up** with two threads at ~5M ops/s each (2.7M tickets lost): p50 was recomputed from the histogram on every op, pruning ran on every loop, SipHash on thread ids. Fixed (p50 every 1,024 ops, prune every 1 ms, integer hasher).
+5. **Mark cost read as 0**: the ring file appeared before the cost was written. Now the ring is built under a temporary name and renamed.
+6. **Migration 2 → 3 → 2 invisible** (75% in some runs): cores were drained one after another, so "out on 2" was paired with "back on 2". Events are now merged by time across cores before accounting.
+7. **The accuracy check compared two different things**: loop throughput per op versus one operation's latency. Split into accuracy (marked op vs the same op bracketed by bare reads, interleaved op by op so both see the same core speed) and overhead (loop with vs without marks).
+8. **Marks cost the program ~57 ns per piece** although the measurement adds ~8 ns: the producer read the consumer's index (another core's cache line) on every push, and the parasite spun on the producers' lines. The producer now caches indexes, the parasite polls every 50 µs, and the start mark uses rdtsc + rdpid instead of rdtscp: ~31 ns.
+
+**Criterion changes, with reason:**
+- F was "off-CPU duration within 2 µs of the thief's burst". Measured: the parasite's value is always larger (by 1.0–3.6 µs p10–p90, tail to 8 µs), never smaller, because the thief's record cannot include its own kernel wake-up and go-to-sleep paths. F is now: the off-CPU interval covers the burst (≥95%) and the median excess is < 5 µs, with p90 and max printed.
+- J was "own p50 within 15% of the same loop timed externally". That compared throughput with latency (see 7). J is now: own p50 within 5% of the same operation timed alone, interleaved; overhead is reported separately.
+
+Result: 5 consecutive passes of all ten checks (A, F, B, C, D, E, G×2, H, J); the fake parasite fails all.
+
 ## Next
-- Several named pieces; a histogram per (piece, core type).
-- Several victim cores at once.
-- eBPF only if filtering inside the kernel becomes necessary.
+- Split Tokio pieces into running and waiting.
+- Planted NET_RX scenario (needs root for RPS on loopback).
+- Hardware causes for the unexplained P-core stalls (frequency, C-states, cache).
 
 ## Abandon if
 - the marks slow the victim more than the defects it looks for;

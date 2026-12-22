@@ -1,71 +1,92 @@
 # parasite
 
-Takes one CPU core for a few seconds, watches another core, and tells you **why each slow operation was slow**.
+Takes one CPU core, watches the cores your program runs on, and tells you **where every nanosecond of each operation went**: your own code, its children, or the kernel (preempted and by whom, interrupts, softirqs, page faults, migrations). Every accusation carries the kernel event that proves it.
 
-Percentiles tell you *that* p99.9 is bad. They do not tell you whether the slow operations were preempted by another process, stalled on a page fault, hit by an interrupt, or just slow in your own code. `parasite` answers that per operation, live, and every accusation carries the kernel event that proves it.
+Built for latency-critical Rust services (trading systems, packet processing) to be run for seconds at a time, for example on the production machine outside market hours with replayed traffic.
 
 ```
- victim (core N)                                   parasite (its own core)
- marks start/end ──► shared SPSC ring (/dev/shm) ─┐
-                                                   ├─► join by timestamp ─► per-piece histogram ─► cause
- kernel tracepoints on core N ──► perf mmap ring ─┘
+ your program (cores 2,3)                         parasite (core 9)
+ piece!("decode") ──► per-thread SPSC ring ──────┐
+                      (/dev/shm/parasite-<pid>)  ├─► merge by time ─► per-op accounting ─► report
+ kernel tracepoints on cores 2,3 ─► perf rings ──┘
 ```
+
+## Use it
+```toml
+[dependencies]
+parasite = { git = "https://github.com/Saboyaa/parasite" }
+# in builds that must carry no marks at all:
+# parasite = { git = "...", default-features = false }
+```
+```rust
+fn on_packet(p: &[u8]) {
+    let _p = parasite::piece!("on_packet");
+    let msg = { let _d = parasite::piece!("decode"); decode(p) };   // pieces nest
+    { let _b = parasite::piece!("book"); book.apply(&msg) };
+}
+```
+```
+sudo parasite record --pid $(pidof my-service) --cores 2,3 --core 9 --for 10 --out run.txt
+parasite report run.txt
+```
+Without root, once per boot: `sudo sysctl kernel.perf_event_paranoid=-1 && sudo chmod -R go+rX /sys/kernel/tracing`.
+
+Each instrumented thread publishes its ring on its first mark; the parasite attaches and detaches at will. Until a parasite attaches, a mark costs two timestamp reads and one load.
+
+## What the report says
+Per (piece, core): count, p50 / p99 / p99.9 / max, **own** p50 and p99 (minus kernel time, children and the mark offset), kernel share, page faults, migrations. Then every slow operation (more than 5× its p50) with its verdict:
+
+| Cause | Evidence in the report |
+|---|---|
+| `child` | the slow child piece and how much of the excess it explains |
+| `migrated` | from core X to core Y (from `rdtscp` or from the scheduler), time off-CPU |
+| `off_cpu` | who came in, when, and for exactly how long (`sched_switch` out/in) |
+| `interrupt` / `softirq` | the handler (`timer`, the IRQ's name, `softirq:NET_RX`...) and its measured duration (entry/exit) |
+| `page_fault` | when, and how many |
+| `unexplained` | no kernel event at all: the time was the program's own (or the hardware's) |
 
 ## How it works
-1. **Marks.** The program under test writes `(piece, start, end)` tickets into a single-producer single-consumer ring in shared memory. The ring never blocks the victim: when it is full it drops and counts.
-2. **Kernel events, live.** The parasite opens tracepoints on the victim's core with `perf_event_open` (`sched_switch`, `page_fault_user`, IRQ, softirq and every `irq_vectors:*_entry`), redirects them all into one mmap ring, and drains it from its own core. No eBPF, no clang, no `perf` binary.
-3. **Normal.** A fixed-size log histogram per piece (64×16 buckets, ~6% resolution). The first 10,000 operations only teach what normal looks like.
-4. **Slow** means more than 5× the piece's p50.
-5. **Cause.** Each slow operation is matched against the kernel events inside its interval, in this priority: `off_cpu` (the victim was switched out, and the report names who came in) > `page_fault` > `interrupt` > `unexplained`. Without an event there is no accusation: the answer is `unexplained`, never "your code".
-
-Both sides use `CLOCK_MONOTONIC`, the clock the kernel stamps trace events with, so no clock conversion is needed.
+- **Marks:** `rdtsc` + `rdpid` to start, `rdtscp` to end (so the core of each end is known). Raw TSC goes into the ring; the parasite converts it to the kernel's perf clock with the `time_zero/time_mult/time_shift` the kernel publishes, so marks and kernel events share one clock with no calibration.
+- **Rings:** one single-producer single-consumer ring per thread in shared memory. The producer keeps private copies of the indexes and only reads the consumer's cache line when the ring looks full; the parasite polls every ~50 µs instead of spinning on the rings. Full ring: drop and count, never wait.
+- **Kernel:** `perf_event_open` on tracepoints per watched core (`sched_switch`, `page_fault_user`, IRQ and softirq entry/exit, every `irq_vectors:*` pair the kernel allows), all redirected into one mmap ring per core. No eBPF, no clang, no perf binary. Events from all cores are **merged by time** before accounting (a thread that hops 2 → 3 → 2 inside one operation is otherwise invisible).
+- **Accounting:** each operation is judged 2 ms after it ends, once every core has delivered. Kernel time is the union of off-CPU and handler intervals inside it; handlers that ran while the thread was off-CPU belong to someone else.
 
 ## Proving it works
-`verify` plants a known defect, runs the parasite, and compares its report with an answer key written by the victim (never by the parasite):
+`./run.sh` builds and runs `verify` under a 400 MB memory cap. It plants each defect in a synthetic victim and compares the report with an answer key the victim (or a thief process) writes. Never the parasite.
 
-| Scenario | Planted defect | Must say |
-|---|---|---|
-| A. preempted | a thief process takes the victim's core in 0.4 ms bursts | `off_cpu`, `next=thief` |
-| B. page fault | 1 in 1,000 operations touches memory just returned with `madvise(DONTNEED)` | `page_fault` |
-| C. own code | 1 in 1,000 operations does 50× more work | flagged, and the kernel not blamed |
-| D. innocent | nothing | every accusation carries its event |
+| | Planted | Must say | Result (5 consecutive runs) |
+|---|---|---|---|
+| A | a thief takes the victim's core in 0.4 ms bursts | `off_cpu next=thief` | 99–100% found, 100% precision |
+| F | same | off-CPU time covers each burst; median excess < 5 µs | 99–100% cover; excess median 1.6 µs, p90 3.0 µs (the thief's own wake-up/sleep path) |
+| B | page returned with `madvise` before 1 in 1,000 ops | `page_fault` | 99–100% |
+| C | 50× more work in 1 in 1,000 ops | flagged, kernel **not** blamed | 99% |
+| D | nothing | every accusation carries its event | pass |
+| E | two threads on cores 2 and 3, thief only on 3 | only the thread on 3 | 96–100%, 100% precision |
+| G | `outer { inner }`, page fault inside `inner` | `outer`: `child=inner`; `inner`: `page_fault` | 99% / 99% |
+| H | thread moved to core 3 and back inside one op | `migrated from=2 to=3` | 98% |
+| J | a ~100 ns operation | own p50 within 5% of the same op timed alone | 96–100% |
 
-A and B pass at ≥95% found and ≥95% precision. Every scenario requires zero lost tickets and zero lost kernel events. A fake parasite that guesses causes at random must fail all four, and it does.
+0 lost tickets and 0 lost kernel events in every run; peak memory 14 MB. A fake parasite that guesses fails every scenario. The ~1–2% not found in B, C, G, H are the sabotages inside the 10,000-operation warm-up, when "normal" is not known yet.
 
-```
-./run.sh             # live kernel events; needs the permissions below
-./run.sh --fake      # sanity check: must FAIL everywhere
-./run.sh --no-kernel # timing only: A and B must fail
-```
-`run.sh` builds and runs `verify` inside a `systemd-run` scope capped at 400 MB.
+**Cost to the program** (J, P-core, i7-1265U): a ~85 ns operation takes ~116 ns with marks: **about 31 ns per piece** of throughput, while the measurement itself adds 7–10 ns, which is subtracted. For pieces shorter than ~200 ns, mark the enclosing piece instead.
 
-**Permissions.** Reading tracepoints needs root, or for one boot:
-```
-sudo sysctl kernel.perf_event_paranoid=-1
-sudo chmod -R go+rX /sys/kernel/tracing
-```
-
-## Results
-Linux 6.8 on an i7-1265U laptop (2 P-cores with SMT, 8 E-cores). Victim on P-core 2, parasite on E-core 9, 2,000,000 operations per scenario.
-
-- **5 consecutive passes** of all four scenarios with live kernel events, while music played in a browser on the same machine: A 98–100% found with 100% precision, B 100% / 100%, C 95–96% (close to the threshold). 0 lost tickets, 0 lost kernel events, peak memory 8 MB. The fake parasite failed all four.
-- Overhead on the victim, scenario D, 5 alternating runs: p50 200 ns with and without the parasite reading kernel events; p99.9 800–864 ns without, 672–800 ns with. No measurable cost at this resolution. The cost of the marks themselves has not been measured.
-
-### What it found on the laptop
-- A Wi-Fi IRQ thread and `kworker`s preempting the victim for 5–36 µs.
-- With music playing in Firefox, its `AudioIPC` callback thread ran on the victim's core and preempted it ~23 times per run. The parasite named it. Telling the program's fault apart from everyone else's is the point, so `verify` scores A's precision on the planted thief only and accepts other intruders when they come with their event.
-- ~230 slow operations per run (1.0–1.4 µs) on P-cores with **no** kernel event anywhere near them (median 134 µs from the nearest event). Zero on E-cores 4 and 5. Not SMI (the `msr/smi` counter stayed at 0). Loading the SMT sibling barely changed it. Cause unknown.
+## Things it found on a laptop
+- With music playing in Firefox, its `AudioIPC` callback thread ran on the victim's core and preempted it ~23 times per run; the parasite named it.
+- `kworker`s and a Wi-Fi IRQ thread preempting for 5–36 µs.
+- ~230 slow operations per run (1.0–1.4 µs) on P-cores with **no** kernel event near them; zero on E-cores. Not SMI. Cause unknown (frequency or power-state transitions are the next suspect).
 
 ## Limits
-- x86-64 Linux only. One victim core, one named piece of work.
-- The victim must be instrumented.
-- Other interrupt sources are attributed but not tested with a planted answer key.
+- x86-64 Linux; needs `rdpid` for the cheapest start mark (falls back to `rdtscp`).
+- Tokio: a piece that crosses an `.await` is reported with the thread it started and ended on (`crossed`), but its time is not yet split into running and waiting.
+- Softirq attribution is implemented and unit-tested; the planted NET_RX scenario needs root (to steer loopback packets with RPS) and is not in the default run yet.
+- Hardware causes (frequency, C-states, cache misses) are not attributed yet.
+- `irq_work` entry/exit is refused by some kernels even with `perf_event_paranoid=-1`; refused events are listed in the report.
 
 ## Prior art
-- SHIM (Yang et al., ISCA 2015): a profiler on a sibling hardware thread sampling at very high rates.
-- KUtrace (Dick Sites): every kernel/user transition, needs a kernel patch.
-- magic-trace (Jane Street): Intel PT, function-level traces around a trigger.
-- `perf sched timehist`, `rtla osnoise`: scheduling and OS-noise views, not per-operation blame.
+SHIM (ISCA 2015), KUtrace (Dick Sites), magic-trace (Jane Street), `perf sched timehist`, `rtla osnoise`.
+
+## How it was built
+With Claude Code as the coding agent. I set the goal, the acceptance tests and the rules (`AGENTS.md`): done means `verify` passed 5 times in a row; never edit the answer key or a threshold to pass; every number states its run count and range. The measurements, the bugs `verify` caught, and every change to a criterion, with the reason, are in `DESIGN.md` and `SPEC-1.0.md`.
 
 ## License
 MIT
