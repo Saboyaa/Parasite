@@ -48,7 +48,7 @@ fn main() {
     let mut names: HashMap<u16, String> = HashMap::new();
     let mut acc = account::Kernel::default();
     let mut queues: Vec<VecDeque<(u64, parasite::kernel::Event)>> = kernels.iter().map(|_| VecDeque::new()).collect();
-    let mut stats: BTreeMap<(u16, u16), Stats> = BTreeMap::new();
+    let mut stats: std::collections::HashMap<u32, Stats, std::hash::BuildHasherDefault<account::IntHasher>> = Default::default();
     let mut slow_lines: Vec<String> = vec![];
     let (mut tickets, mut slow_discarded, mut rng, mut exited_at) = (0u64, 0u64, 0x9E3779B97F4A7C15u64, None::<Instant>);
     loop {
@@ -93,21 +93,24 @@ fn main() {
         let finishing = exited_at.map_or(false, |t| t.elapsed() > Duration::from_millis(20))
             || for_s.map_or(false, |s| t0.elapsed().as_secs_f64() > s + 0.05);
         for th in threads.iter_mut() {
+            // judge at most this many per thread per loop, so every ring is drained often and never fills
+            let mut budget = 4096;
             while let Some(t) = th.pending.front().copied() {
+                if budget == 0 { work += 1; break; }
+                budget -= 1;
                 let (s, e) = (clk.to_ns(t.start), clk.to_ns(t.end));
                 if !finishing && e + SETTLE_NS > now_ns { break; }
                 th.pending.pop_front();
                 tickets += 1;
                 work += 1;
                 let dur = e.saturating_sub(s);
-                let st = stats.entry((t.piece, t.end_cpu)).or_default();
+                let st = stats.entry((t.piece as u32) << 16 | t.end_cpu as u32).or_default();
                 // the p50 moves slowly: recompute it every 1,024 operations instead of scanning the histogram each time
                 if st.dur.count() % 1024 == 0 { st.p50 = st.dur.quantile(0.5); }
                 let p50 = st.p50;
                 let warm = st.dur.count() >= WARMUP;
                 let excess = dur.saturating_sub(p50);
                 let slow = warm && (dur > SLOW_FACTOR * p50 || (fake && { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng % 500 == 0 }));
-                let name = names.get(&t.piece).map_or("?", |s| s.as_str()).to_string();
                 if t.flags & FLAG_ASYNC != 0 {
                     // Async piece: the thread ran other tasks while this one waited, so the kernel's view of the
                     // thread says nothing about it. Split the span into polled (running) and waiting.
@@ -131,6 +134,7 @@ fn main() {
                                 (kev, c) => (kev, c, b.kernel_ns),
                             }
                         };
+                        let name = names.get(&t.piece).map_or("?", |s| s.as_str());
                         if slow_lines.len() < MAX_SLOW_LINES { slow_lines.push(format!("{} {} {} {name} {} {dur} {kns} {ev} {cause}", t.start, t.end, th.tid, t.end_cpu)); }
                         else { slow_discarded += 1; }
                     }
@@ -167,6 +171,7 @@ fn main() {
                     let (ev, cause) = if fake { ("-".to_string(), ["off_cpu", "page_fault", "own_code"][slow_lines.len() % 3]) }
                         else { account::verdict(&b, excess, migrated, child.as_ref().map(|(n, x)| (n.as_str(), *x)), hw.as_ref()) };
                     if slow_lines.len() < MAX_SLOW_LINES {
+                        let name = names.get(&t.piece).map_or("?", |s| s.as_str());
                         slow_lines.push(format!("{} {} {} {name} {} {dur} {} {ev} {cause}", t.start, t.end, th.tid, t.end_cpu, b.kernel_ns));
                     } else { slow_discarded += 1; }
                 }
@@ -192,9 +197,11 @@ fn main() {
     for t in &threads { writeln!(f, "# thread {} mark_cost_ns {}", t.tid, t.mark_cost_ns).unwrap(); }
     if let Some((_, k)) = kernels.first() { if !k.skipped.is_empty() { writeln!(f, "# events refused by the kernel (not watched): {}", k.skipped.join(" ")).unwrap(); } }
     writeln!(f, "## pieces: piece cpu n p50 p99 p999 max own_p50 own_p99 kernel% off_cpu_ns irq_ns softirq_ns faults migrated crossed slow wait_ns run_ns ipc llc_miss_per_op cycles_per_tsc").unwrap();
-    for ((p, c), s) in &stats {
+    let mut keys: Vec<u32> = stats.keys().copied().collect();
+    keys.sort();
+    for (p, c, s) in keys.iter().map(|k| ((k >> 16) as u16, (k & 0xffff) as u16, &stats[k])) {
         let sum_dur: f64 = s.dur.mean() * s.dur.count() as f64;
-        write!(f, "{} {c} {} {} {} {} {} {} {} {:.3} {} {} {} {} {} {} {}", names.get(p).map_or("?", |s| s.as_str()), s.dur.count(), s.dur.quantile(0.5), s.dur.quantile(0.99),
+        write!(f, "{} {c} {} {} {} {} {} {} {} {:.3} {} {} {} {} {} {} {}", names.get(&p).map_or("?", |s| s.as_str()), s.dur.count(), s.dur.quantile(0.5), s.dur.quantile(0.99),
             s.dur.quantile(0.999), s.dur.max(), s.own.quantile(0.5), s.own.quantile(0.99), 100.0 * s.kernel as f64 / sum_dur.max(1.0),
             s.off, s.irq, s.soft, s.faults, s.migrated, s.crossed, s.slow).unwrap();
         // the extra columns go on the same line
